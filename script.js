@@ -53,6 +53,7 @@ class Game {
             campaignCooldown: 0,
             eventsThisWeek: 0,
             lastEventDay: 0,
+            eventsCompleted: 0,
             eventConstructionCounters: {
                 house: 0,
                 factory: 0,
@@ -268,11 +269,15 @@ class Game {
         this.addBuilding('house', 2, 3);
         this.addBuilding('solar', 5, 2);
         
+        this.calculateCapacities();
         this.setupMissions();
         this.updateUI();
     }
 
     pauseResume() {
+        // Evita criar um segundo timer antes do início ou após o fim do jogo
+        if (!this.state.running || this.state.gameOver) return;
+
         this.state.paused = !this.state.paused;
         const pauseBtn = document.getElementById('pause-btn');
         
@@ -354,8 +359,9 @@ class Game {
             this.state.population = this.state.housingCapacity;
         }
         
-        this.state.jobsFilled = Math.min(this.state.population * 0.5, this.state.jobsAvailable);
-        this.state.unemployed = Math.max(0, (this.state.population * 0.5) - this.state.jobsFilled);
+        const workforce = Math.floor(this.state.population * 0.5);
+        this.state.jobsFilled = Math.min(workforce, this.state.jobsAvailable);
+        this.state.unemployed = Math.max(0, workforce - this.state.jobsFilled);
         
         const energyNet = this.state.energyProduction - this.state.energyConsumption;
         const energyPercentage = Math.max(0, Math.min(100, (energyNet / Math.max(1, this.state.energyConsumption)) * 100));
@@ -584,10 +590,17 @@ class Game {
                     
                     this.notify(`${this.getBuildingName(type)} construído!`);
                     
+                    // Recalcula capacidades para a nova construção valer imediatamente
+                    this.calculateCapacities();
+
                     if (type === 'house' && this.state.migrants > 0) {
                         this.processMigrants();
                     }
-                    
+
+                    // Atualiza na hora o progresso dos eventos e o estado dos botões
+                    this.renderActiveEvents();
+                    this.updateUI();
+
                     placed = true;
                 }
             }
@@ -600,8 +613,10 @@ class Game {
     }
 
     addBuilding(type, col, row) {
+        // ID inteiro: IDs com ponto decimal quebravam o querySelector do upgrade
+        this.nextBuildingId = (this.nextBuildingId || 0) + 1;
         const building = {
-            id: Date.now() + Math.random(),
+            id: this.nextBuildingId,
             type: type,
             col: col,
             row: row,
@@ -699,7 +714,7 @@ class Game {
 
         const building = this.state.selectedBuilding;
         const upgradeCost = Math.floor(this.config.costs[building.type] * 
-            Math.pow(this.config.upgradeFactor, building.level - 1));
+            Math.pow(this.config.costs.upgradeFactor, building.level - 1));
 
         if (this.state.money < upgradeCost) {
             this.notify(`Dinheiro insuficiente! Necessário: $${upgradeCost}`, true);
@@ -715,6 +730,8 @@ class Game {
                 levelElement.textContent = building.level;
             }
             
+            this.calculateCapacities();
+            this.updateUI();
             this.notify(`${building.name} melhorado para nível ${building.level}!`);
             this.spawnFloater('⬆️ Nível ' + building.level, 
                 building.col * this.config.gridSize + 40, 
@@ -997,8 +1014,9 @@ class Game {
         });
         
         this.state.activeEvents.splice(eventIndex, 1);
+        this.state.eventsCompleted++;
         this.renderActiveEvents();
-        
+
         this.notify(`✅ Evento concluído: ${event.title}! Recompensa recebida.`);
     }
 
@@ -1046,7 +1064,8 @@ class Game {
             const populationScore = Math.min(100, (this.state.population / 10));
             const recycleScore = this.state.recycling;
             const employmentScore = this.state.population > 0 ? (this.state.jobsFilled / this.state.population) * 100 : 0;
-            const eventsScore = Math.min(20, this.state.activeEvents.length * 5);
+            // Bônus por eventos resolvidos (eventos pendentes não contam)
+            const eventsScore = Math.min(20, this.state.eventsCompleted * 2);
             
             this.state.score = Math.floor(
                 (pollutionScore * 0.2) + 
@@ -1112,6 +1131,7 @@ class Game {
             <div>🏠 Casas Construídas: <strong>${this.state.buildings.filter(b => b.type === 'house').length}</strong></div>
             <div>🏭 Indústrias Construídas: <strong>${this.state.buildings.filter(b => b.type === 'factory').length}</strong></div>
             <div>📅 Dias Sobrevividos: <strong>${this.state.day}</strong></div>
+            <div>📢 Eventos Resolvidos: <strong>${this.state.eventsCompleted}</strong></div>
             <div>🎯 Missões Concluídas: <strong>${this.state.missions.filter(m => m.done).length}/${this.state.missions.length}</strong></div>
         `;
         
