@@ -1,1313 +1,1277 @@
+'use strict';
+
+/* =========================================================
+   EcoCity 2.0 — Simulador de Sustentabilidade
+   ---------------------------------------------------------
+   Estrutura:
+   1. Configuração e dados (construções, eventos, missões)
+   2. Utilitários
+   3. Classe Game: simulação, ações do jogador e interface
+   ========================================================= */
+
+/* ---------- 1. Configuração ---------- */
+
+const CONFIG = {
+    maxDays: 100,
+    cols: 12,
+    rows: 9,
+    startMoney: 10000,
+    startPopulation: 100,
+    startHappiness: 60,
+    startPollution: 10,
+    speeds: { 1: 3000, 2: 1500, 3: 700 },    // ms por dia
+    maxLevel: 3,
+    workforceRatio: 0.6,                     // fração dos moradores que trabalha
+    incomePerResident: 1.2,                  // $/dia por morador
+    incomePerWorker: 2.5,                    // $/dia extra por trabalhador empregado
+    minPopulation: 20,                       // abaixo disso a cidade vira "fantasma"
+    severeShortage: 0.2,                     // falta de energia (fração) que conta para o apagão total
+    demolishRefund: 0.4,
+    maxMigrantQueue: 400,
+    campaign: { cost: 1000, cooldown: 7, duration: 5, happiness: 10, awareness: 5, maxAwareness: 25 },
+    taxes: {
+        low:    { mult: 0.7, happiness: 8,   hint: 'Arrecadação −30%, mas os moradores ficam mais felizes (+8).' },
+        normal: { mult: 1.0, happiness: 0,   hint: 'Arrecadação padrão, sem efeito na felicidade.' },
+        high:   { mult: 1.4, happiness: -12, hint: 'Arrecadação +40%, mas a felicidade cai (−12).' }
+    },
+    // Limites que levam à derrota se mantidos por "graceDays" dias seguidos
+    limits: { pollution: 90, happiness: 10 },
+    graceDays: { pollution: 3, happiness: 3, blackout: 5, debt: 7 },
+    saveKey: 'ecocity2-save-v1',
+    bestKey: 'ecocity2-best-v1'
+};
+
+const BUILDINGS = {
+    house: {
+        name: 'Residencial', icon: '🏠', color: '#5aa9e6',
+        cost: 1500, upkeep: 10, housing: 100, energy: 2
+    },
+    factory: {
+        name: 'Indústria', icon: '🏭', color: '#e57a5f',
+        cost: 3000, upkeep: 30, jobs: 50, energy: 10, pollution: 8
+    },
+    solar: {
+        name: 'Usina Solar', icon: '☀️', color: '#f5c542',
+        cost: 3500, upkeep: 20, energyOut: 30
+    },
+    park: {
+        name: 'Parque', icon: '🌳', color: '#4cc38a',
+        cost: 2500, upkeep: 15, parkCoverage: 150, pollution: -3, energy: 0.5
+    },
+    recycle: {
+        name: 'Reciclagem', icon: '♻️', color: '#a385e8',
+        cost: 3500, upkeep: 25, recycleCapacity: 250, pollution: -2, energy: 3
+    }
+};
+
+const BUILD_ORDER = ['house', 'factory', 'solar', 'park', 'recycle'];
+
+// Eventos aparecem só quando fazem sentido para a situação da cidade (when)
+const EVENT_TEMPLATES = [
+    {
+        id: 'move_out', icon: '🏠', title: 'Falta de moradia',
+        description: 'Famílias reclamam que não há onde morar. Construa 2 casas novas.',
+        types: ['house'], count: 2, days: 7,
+        reward: { money: 800, happiness: 8 }, penalty: { money: -600, happiness: -10 },
+        when: g => g.stats.housing - g.state.population < 30 || g.state.migrants > 20
+    },
+    {
+        id: 'no_park', icon: '🌳', title: 'Pedido por áreas verdes',
+        description: 'Os moradores querem um lugar para passear. Construa um parque novo.',
+        types: ['park'], count: 1, days: 5,
+        reward: { money: 600, happiness: 10 }, penalty: { happiness: -12 },
+        when: g => g.stats.parkCoverage < 1
+    },
+    {
+        id: 'pollution_complaint', icon: '🌫️', title: 'Queixa de poluição',
+        description: 'O ar está pesado. Construa um parque ou um centro de reciclagem.',
+        types: ['park', 'recycle'], count: 1, days: 5,
+        reward: { money: 700, pollution: -8 }, penalty: { money: -500, happiness: -12 },
+        when: g => g.state.pollution > 25
+    },
+    {
+        id: 'energy_crisis', icon: '⚡', title: 'Rede elétrica no limite',
+        description: 'O consumo está perto da produção. Construa uma usina solar.',
+        types: ['solar'], count: 1, days: 6,
+        reward: { money: 1500, happiness: 5 }, penalty: { money: -800, happiness: -10 },
+        when: g => g.stats.energyProd - g.stats.energyCons < g.stats.energyProd * 0.25
+    },
+    {
+        id: 'population_boom', icon: '👥', title: 'Boom populacional',
+        description: 'A cidade virou notícia e muita gente quer se mudar. Construa 3 casas.',
+        types: ['house'], count: 3, days: 8,
+        reward: { money: 1200, migrants: 150 }, penalty: { happiness: -15 },
+        when: g => g.state.happiness > 60
+    },
+    {
+        id: 'job_crisis', icon: '💼', title: 'Crise de empregos',
+        description: 'Há muitos desempregados. Construa uma indústria nova.',
+        types: ['factory'], count: 1, days: 6,
+        reward: { money: 1000, happiness: 8 }, penalty: { money: -700, happiness: -12 },
+        when: g => g.stats.unemploymentRate > 0.2
+    }
+];
+
+const EVENT_BY_ID = Object.fromEntries(EVENT_TEMPLATES.map(t => [t.id, t]));
+
+// progress(game) devolve [valor atual, meta]
+const MISSIONS = [
+    { id: 'factory', text: 'Construa sua primeira indústria', reward: 3000,
+      progress: g => [g.count('factory'), 1] },
+    { id: 'parks', text: 'Tenha 3 parques na cidade', reward: 3000,
+      progress: g => [g.count('park'), 3] },
+    { id: 'pop500', text: 'Alcance 500 habitantes', reward: 4000,
+      progress: g => [g.state.population, 500] },
+    { id: 'jobs250', text: 'Tenha 250 trabalhadores empregados', reward: 4000,
+      progress: g => [g.stats.employed, 250] },
+    { id: 'happy75', text: 'Alcance 75% de felicidade', reward: 3500, unit: '%',
+      progress: g => [Math.floor(g.state.happiness), 75] },
+    { id: 'level3', text: 'Leve um edifício ao nível 3', reward: 3000,
+      progress: g => [g.state.buildings.reduce((max, b) => Math.max(max, b.level), 0), 3] },
+    { id: 'recycle60', text: 'Recicle 60% do lixo com 500+ habitantes', reward: 4000, unit: '%',
+      progress: g => [g.state.population >= 500 ? Math.floor(g.stats.recyclingRate) : 0, 60] },
+    { id: 'clean1000', text: 'Chegue a 1.000 habitantes com poluição abaixo de 30%', reward: 8000,
+      progress: g => [g.state.pollution < 30 ? g.state.population : 0, 1000] }
+];
+
+const ENDINGS = {
+    victory:   { icon: '🏆', title: 'Mandato concluído!', msg: 'Você governou EcoCity pelos 100 dias do mandato.' },
+    pollution: { icon: '☠️', title: 'Colapso ambiental', msg: 'A poluição ficou em nível crítico por dias seguidos e a cidade precisou ser evacuada.' },
+    happiness: { icon: '😡', title: 'Revolta popular', msg: 'Os moradores, revoltados com a gestão, tiraram você do cargo.' },
+    blackout:  { icon: '🔌', title: 'Apagão total', msg: 'A cidade passou dias sem energia suficiente e parou de funcionar.' },
+    debt:      { icon: '💸', title: 'Falência', msg: 'A prefeitura ficou no vermelho por tempo demais e perdeu o crédito.' },
+    exodus:    { icon: '🏚️', title: 'Cidade fantasma', msg: 'Quase todos os moradores foram embora. Não sobrou cidade para governar.' }
+};
+
+/* ---------- 2. Utilitários ---------- */
+
+const $ = id => document.getElementById(id);
+const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+const fmt = n => Math.round(n).toLocaleString('pt-BR');
+const fmtDec = n => Number(n).toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+const money = n => (n < 0 ? '−$' : '$') + fmt(Math.abs(n));
+const signed = (n, suffix = '') => (n >= 0 ? '+' : '−') + fmtDec(Math.abs(n)) + suffix;
+const levelMult = level => 1 + 0.5 * (level - 1);
+const plural = (n, one, many) => `${fmt(n)} ${Math.round(n) === 1 ? one : many}`;
+
+// Lista de efeitos de uma construção em um nível, para dicas e painel de seleção
+function effectList(type, level = 1) {
+    const d = BUILDINGS[type];
+    const m = levelMult(level);
+    const out = [];
+    if (d.housing) out.push(['👥 Moradia', `+${fmt(d.housing * m)}`]);
+    if (d.jobs) out.push(['💼 Empregos', `+${fmt(d.jobs * m)}`]);
+    if (d.energyOut) out.push(['⚡ Gera', `${fmt(d.energyOut * m)} MW`]);
+    if (d.energy) out.push(['⚡ Consome', `${fmtDec(d.energy * m)} MW`]);
+    if (d.parkCoverage) out.push(['🌳 Lazer para', `${fmt(d.parkCoverage * m)} moradores`]);
+    if (d.recycleCapacity) out.push(['♻️ Recicla lixo de', `${fmt(d.recycleCapacity * m)} moradores`]);
+    if (d.pollution) out.push(['🌫️ Poluição', signed(d.pollution * m)]);
+    out.push(['🔧 Manutenção', `${money(d.upkeep * m)}/dia`]);
+    return out;
+}
+
+function effectsText(fx) {
+    const parts = [];
+    if (fx.money) parts.push(fx.money > 0 ? `+${money(fx.money)}` : money(fx.money));
+    if (fx.happiness) parts.push(`${signed(fx.happiness)} 😊`);
+    if (fx.pollution) parts.push(`${signed(fx.pollution)} 🌫️`);
+    if (fx.migrants) parts.push(`+${fmt(fx.migrants)} 👥`);
+    return parts.join(' · ');
+}
+
+/* ---------- 3. Jogo ---------- */
+
 class Game {
     constructor() {
-        this.config = {
-            tickRate: 3000,
-            maxDays: 100,
-            gridSize: 80,
-            gridCols: 12,
-            gridRows: 9,
-            costs: {
-                house: 1500,
-                factory: 3000,
-                solar: 4000,
-                park: 2500,
-                recycle: 3500,
-                campaign: 1000,
-                upgradeFactor: 1.8
-            },
-            taxCooldown: 7,
-            maxEventsPerWeek: 2,
-            capacities: {
-                house: { people: 100, energy: 2 },
-                factory: { jobs: 50, energy: 10, pollution: 5 },
-                solar: { energy: 30 },
-                park: { happiness: 5, pollution: -3 },
-                recycle: { pollution: -2, recycling: 10 }
-            }
+        this.ui = {
+            running: false,
+            over: false,
+            speed: 0,
+            lastSpeed: 1,
+            timer: null,
+            tool: null,
+            selectedId: null,
+            demolishArmed: false,
+            hoverCell: null,
+            justBuilt: null
         };
+        this.state = Game.initialState();
+        this.stats = this.computeStats();
+        this.cells = [];
 
-        this.state = {
+        this.buildMap();
+        this.buildToolbar();
+        this.bindEvents();
+        this.showStartScreen();
+    }
+
+    static initialState() {
+        return {
+            version: 1,
             day: 1,
-            week: 1,
-            money: 10000,
-            population: 100,
-            energy: 100,
-            energyProduction: 0,
-            energyConsumption: 0,
-            happiness: 60,
-            pollution: 10,
-            recycling: 0,
-            housingCapacity: 0,
-            jobsAvailable: 0,
-            jobsFilled: 0,
-            unemployed: 0,
+            money: CONFIG.startMoney,
+            population: CONFIG.startPopulation,
+            happiness: CONFIG.startHappiness,
+            pollution: CONFIG.startPollution,
             migrants: 0,
             buildings: [],
-            missions: [],
-            activeEvents: [],
-            selectedBuilding: null,
-            running: false,
-            paused: false,
-            gameOver: false,
-            score: 0,
+            nextId: 1,
+            tax: 'normal',
+            awareness: 0,
             campaignCooldown: 0,
-            eventsThisWeek: 0,
+            campaignDays: 0,
+            events: [],
+            nextEventUid: 1,
             lastEventDay: 0,
-            eventsCompleted: 0,
-            eventConstructionCounters: {
-                house: 0,
-                factory: 0,
-                solar: 0,
-                park: 0,
-                recycle: 0
-            }
+            eventsResolved: 0,
+            eventsFailed: 0,
+            missionsDone: [],
+            streaks: { pollution: 0, happiness: 0, blackout: 0, debt: 0 },
+            lastBalance: 0
         };
-
-        this.timer = null;
-        this.eventTemplates = [
-            {
-                id: 'move_out',
-                title: '🏠 Moradores Querendo Sair',
-                description: 'Famílias estão pensando em se mudar devido à falta de infraestrutura. Construa 2 casas novas para mantê-las!',
-                requirement: { type: 'house', count: 2, startCount: 0 },
-                daysToComplete: 5,
-                reward: { money: 500, happiness: 10 },
-                penalty: { money: -1000, happiness: -15 },
-                icon: '🏠',
-                countsBuildingsDuringEvent: true
-            },
-            {
-                id: 'no_park',
-                title: '🌳 Reclamação sobre Parques',
-                description: 'Moradores reclamam da falta de áreas verdes. Construa um parque novo para melhorar a qualidade de vida!',
-                requirement: { type: 'park', count: 1, startCount: 0 },
-                daysToComplete: 3,
-                reward: { money: 300, happiness: 15 },
-                penalty: { money: -500, happiness: -10 },
-                icon: '🌳',
-                countsBuildingsDuringEvent: true
-            },
-            {
-                id: 'pollution_complaint',
-                title: '🌫️ Queixa de Poluição',
-                description: 'Moradores estão sofrendo com a poluição. Construa um centro de reciclagem ou parque novo!',
-                requirement: { type: 'recycle_park', count: 1, startCount: 0 },
-                daysToComplete: 4,
-                reward: { money: 400, pollution: -10 },
-                penalty: { money: -800, happiness: -20 },
-                icon: '⚠️',
-                countsBuildingsDuringEvent: true
-            },
-            {
-                id: 'energy_crisis',
-                title: '⚡ Crise de Energia',
-                description: 'A cidade está com falta de energia. Construa uma usina solar nova!',
-                requirement: { type: 'solar', count: 1, startCount: 0 },
-                daysToComplete: 4,
-                reward: { money: 600, energy: 20 },
-                penalty: { money: -1200, energy: -30 },
-                icon: '⚡',
-                countsBuildingsDuringEvent: true
-            },
-            {
-                id: 'population_boom',
-                title: '👥 Boom Populacional',
-                description: 'Mais pessoas estão vindo para a cidade! Construa 3 casas novas para acomodá-las.',
-                requirement: { type: 'house', count: 3, startCount: 0 },
-                daysToComplete: 6,
-                reward: { money: 800, migrants: 150 },
-                penalty: { money: -1500, happiness: -25 },
-                icon: '👥',
-                countsBuildingsDuringEvent: true
-            },
-            {
-                id: 'job_crisis',
-                title: '💼 Crise de Empregos',
-                description: 'Muitos moradores estão desempregados. Construa uma indústria nova para criar empregos!',
-                requirement: { type: 'factory', count: 1, startCount: 0 },
-                daysToComplete: 5,
-                reward: { money: 700, happiness: 15 },
-                penalty: { money: -900, happiness: -20 },
-                icon: '💼',
-                countsBuildingsDuringEvent: true
-            }
-        ];
-        
-        this.initGrid();
-        this.setupEventListeners();
     }
 
-    initGrid() {
-        const gameGrid = document.getElementById('game-grid');
-        gameGrid.innerHTML = '';
-        
-        // Ajusta o tamanho do grid container
-        gameGrid.style.width = `${this.config.gridCols * this.config.gridSize}px`;
-        gameGrid.style.height = `${this.config.gridRows * this.config.gridSize}px`;
-        
-        for (let row = 0; row < this.config.gridRows; row++) {
-            for (let col = 0; col < this.config.gridCols; col++) {
-                const cell = document.createElement('div');
-                cell.className = 'grid-cell';
-                cell.style.left = `${col * this.config.gridSize}px`;
-                cell.style.top = `${row * this.config.gridSize}px`;
-                gameGrid.appendChild(cell);
-            }
+    /* ===== Ciclo de jogo ===== */
+
+    newGame() {
+        this.state = Game.initialState();
+        // Cidade inicial: um bairro e uma usina
+        this.addBuilding('house', 5, 4);
+        this.addBuilding('solar', 7, 3);
+        this.clearSave();
+        this.begin();
+        this.toast('Bem-vindo, prefeito! Comece criando empregos: a cidade ainda não tem nenhuma indústria.', 'info', 6000);
+    }
+
+    continueGame() {
+        const saved = this.loadSave();
+        if (!saved) return this.newGame();
+        this.state = saved;
+        this.begin();
+        this.toast(`Partida retomada no dia ${this.state.day}.`, 'info');
+    }
+
+    begin() {
+        Object.assign(this.ui, {
+            running: true, over: false, tool: null, selectedId: null, demolishArmed: false, justBuilt: null
+        });
+        $('start-screen').classList.add('hidden');
+        $('end-screen').classList.add('hidden');
+        $('toasts').innerHTML = '';
+        this.cells.forEach(c => { delete c.dataset.key; });
+        this.fitMap();
+        this.refresh();
+        this.setSpeed(1);
+    }
+
+    setSpeed(speed) {
+        if (!this.ui.running || this.ui.over) return;
+        clearInterval(this.ui.timer);
+        this.ui.timer = null;
+        this.ui.speed = speed;
+        if (speed > 0) {
+            this.ui.lastSpeed = speed;
+            this.ui.timer = setInterval(() => this.tick(), CONFIG.speeds[speed]);
         }
+        this.renderSpeed();
     }
 
-    setupEventListeners() {
-        // Botão de início
-        document.getElementById('start-btn').addEventListener('click', () => this.start());
-        
-        // Botão de reinício
-        document.getElementById('restart-btn').addEventListener('click', () => location.reload());
-        
-        // Botão de pausa
-        document.getElementById('pause-btn').addEventListener('click', () => this.pauseResume());
-        
-        // Controle dos painéis
-        document.getElementById('toggle-left-panel').addEventListener('click', () => {
-            document.getElementById('left-panel').classList.toggle('panel-visible');
-        });
-        
-        document.getElementById('toggle-right-panel').addEventListener('click', () => {
-            document.getElementById('right-panel').classList.toggle('panel-visible');
-        });
-
-        // Fecha painéis ao clicar fora (para mobile)
-        document.addEventListener('click', (e) => {
-            const leftPanel = document.getElementById('left-panel');
-            const rightPanel = document.getElementById('right-panel');
-            const toggleLeft = document.getElementById('toggle-left-panel');
-            const toggleRight = document.getElementById('toggle-right-panel');
-            
-            if (leftPanel && !leftPanel.contains(e.target) && toggleLeft && !toggleLeft.contains(e.target)) {
-                leftPanel.classList.remove('panel-visible');
-            }
-            
-            if (rightPanel && !rightPanel.contains(e.target) && toggleRight && !toggleRight.contains(e.target)) {
-                rightPanel.classList.remove('panel-visible');
-            }
-        });
-
-        // Botões de ação
-        document.getElementById('btn-house').addEventListener('click', () => this.build('house'));
-        document.getElementById('btn-factory').addEventListener('click', () => this.build('factory'));
-        document.getElementById('btn-solar').addEventListener('click', () => this.build('solar'));
-        document.getElementById('btn-park').addEventListener('click', () => this.build('park'));
-        document.getElementById('btn-recycle').addEventListener('click', () => this.build('recycle'));
-        document.getElementById('btn-upgrade').addEventListener('click', () => this.upgradeSelected());
-        document.getElementById('btn-campaign').addEventListener('click', () => this.launchCampaign());
-
-        // Scroll na área do jogo
-        const gameArea = document.getElementById('game-area');
-        let isDragging = false;
-        let startX, startY, scrollLeft, scrollTop;
-
-        gameArea.addEventListener('mousedown', (e) => {
-            isDragging = true;
-            startX = e.pageX - gameArea.offsetLeft;
-            startY = e.pageY - gameArea.offsetTop;
-            scrollLeft = gameArea.scrollLeft;
-            scrollTop = gameArea.scrollTop;
-            gameArea.style.cursor = 'grabbing';
-        });
-
-        gameArea.addEventListener('mouseleave', () => {
-            isDragging = false;
-            gameArea.style.cursor = 'grab';
-        });
-
-        gameArea.addEventListener('mouseup', () => {
-            isDragging = false;
-            gameArea.style.cursor = 'grab';
-        });
-
-        gameArea.addEventListener('mousemove', (e) => {
-            if (!isDragging) return;
-            e.preventDefault();
-            const x = e.pageX - gameArea.offsetLeft;
-            const y = e.pageY - gameArea.offsetTop;
-            const walkX = (x - startX) * 2;
-            const walkY = (y - startY) * 2;
-            gameArea.scrollLeft = scrollLeft - walkX;
-            gameArea.scrollTop = scrollTop - walkY;
-        });
-
-        // Suporte a touch para mobile
-        gameArea.addEventListener('touchstart', (e) => {
-            const touch = e.touches[0];
-            startX = touch.pageX;
-            startY = touch.pageY;
-            scrollLeft = gameArea.scrollLeft;
-            scrollTop = gameArea.scrollTop;
-        }, { passive: true });
-
-        gameArea.addEventListener('touchmove', (e) => {
-            if (!this.state.running || this.state.paused) return;
-            e.preventDefault();
-            const touch = e.touches[0];
-            const x = touch.pageX;
-            const y = touch.pageY;
-            const walkX = (x - startX) * 2;
-            const walkY = (y - startY) * 2;
-            gameArea.scrollLeft = scrollLeft - walkX;
-            gameArea.scrollTop = scrollTop - walkY;
-        }, { passive: false });
-    }
-
-    start() {
-        if (this.state.running) return;
-        
-        document.getElementById('start-screen').classList.add('hidden');
-        this.init();
-        this.state.running = true;
-        this.timer = setInterval(() => this.tick(), this.config.tickRate);
-        this.notify("Bem-vindo, prefeito! Gerencie sua cidade com sabedoria.");
-        
-        this.addBuilding('house', 2, 3);
-        this.addBuilding('solar', 5, 2);
-        
-        this.calculateCapacities();
-        this.setupMissions();
-        this.updateUI();
-    }
-
-    pauseResume() {
-        // Evita criar um segundo timer antes do início ou após o fim do jogo
-        if (!this.state.running || this.state.gameOver) return;
-
-        this.state.paused = !this.state.paused;
-        const pauseBtn = document.getElementById('pause-btn');
-        
-        if (this.state.paused) {
-            clearInterval(this.timer);
-            pauseBtn.innerHTML = '▶️ Continuar';
-            this.notify("Jogo pausado");
-        } else {
-            this.timer = setInterval(() => this.tick(), this.config.tickRate);
-            pauseBtn.innerHTML = '⏸️ Pausar';
-            this.notify("Jogo continuado");
-        }
-    }
-
-    init() {
-        this.state.buildings = [];
-        this.state.activeEvents = [];
-        this.updateEnvironment();
+    togglePause() {
+        this.setSpeed(this.ui.speed === 0 ? this.ui.lastSpeed : 0);
     }
 
     tick() {
-        if (this.state.gameOver || !this.state.running || this.state.paused) return;
+        if (!this.ui.running || this.ui.over) return;
+        const s = this.state;
+        s.day++;
 
-        this.state.day++;
-        this.state.week = Math.ceil(this.state.day / 7);
-        
-        this.updateCooldowns();
-        this.updateActiveEvents();
-        
-        const dayPercent = (this.state.day / this.config.maxDays) * 100;
-        document.getElementById('day-fill').style.width = `${dayPercent}%`;
-        document.getElementById('current-day').textContent = this.state.day;
-        document.getElementById('current-day-info').textContent = `${this.state.day}/100`;
+        // 1. Economia: receita de impostos menos manutenção
+        let st = this.computeStats();
+        s.money += st.balance;
+        s.lastBalance = st.balance;
 
-        this.calculateCapacities();
-        this.autoCollectTax();
-        this.generateMigrants();
-        this.processMigrants();
-        this.calculateBuildingEffects();
-        this.updatePopulation();
-        this.updateEnvironment();
-        this.checkMissions();
-        this.tryGenerateEvent();
-        this.checkEndGame();
-        this.updateUI();
+        // 2. Moradores chegando e saindo
+        this.updatePopulation(st);
+        st = this.stats = this.computeStats();
+
+        // 3. Felicidade e poluição caminham em direção às suas metas
+        s.happiness = clamp(s.happiness + (st.happinessTarget - s.happiness) * 0.25, 0, 100);
+        s.pollution = clamp(s.pollution + (st.pollutionTarget - s.pollution) * 0.15, 0, 100);
+
+        // 4. Campanha
+        if (s.campaignDays > 0) s.campaignDays--;
+        if (s.campaignCooldown > 0) s.campaignCooldown--;
+
+        // 5. Eventos
+        this.updateEvents();
+        this.maybeSpawnEvent();
+
+        this.stats = this.computeStats();
+        if (this.checkGameOver()) return;
+
+        this.refresh();
     }
 
-    calculateCapacities() {
-        this.state.housingCapacity = 0;
-        this.state.jobsAvailable = 0;
-        this.state.energyProduction = 0;
-        this.state.energyConsumption = 0;
-        
-        this.state.buildings.forEach(building => {
-            const levelMultiplier = 1 + (building.level - 1) * 0.5;
-            
-            switch (building.type) {
-                case 'house':
-                    this.state.housingCapacity += Math.floor(this.config.capacities.house.people * levelMultiplier);
-                    this.state.energyConsumption += this.config.capacities.house.energy * levelMultiplier;
-                    break;
-                case 'factory':
-                    this.state.jobsAvailable += Math.floor(this.config.capacities.factory.jobs * levelMultiplier);
-                    this.state.energyConsumption += this.config.capacities.factory.energy * levelMultiplier;
-                    break;
-                case 'solar':
-                    this.state.energyProduction += Math.floor(this.config.capacities.solar.energy * levelMultiplier);
-                    break;
-                case 'park':
-                    this.state.energyConsumption += 0.5 * levelMultiplier;
-                    break;
-                case 'recycle':
-                    this.state.energyConsumption += 3 * levelMultiplier;
-                    break;
-            }
-        });
-        
-        if (this.state.population > this.state.housingCapacity) {
-            this.state.population = this.state.housingCapacity;
-        }
-        
-        const workforce = Math.floor(this.state.population * 0.5);
-        this.state.jobsFilled = Math.min(workforce, this.state.jobsAvailable);
-        this.state.unemployed = Math.max(0, workforce - this.state.jobsFilled);
-        
-        const energyNet = this.state.energyProduction - this.state.energyConsumption;
-        const energyPercentage = Math.max(0, Math.min(100, (energyNet / Math.max(1, this.state.energyConsumption)) * 100));
-        this.state.energy = energyPercentage;
-    }
+    /* ===== Simulação ===== */
 
-        autoCollectTax() {
-        // Coleta automática de impostos a cada 7 dias
-        if (this.state.day % 7 === 0 && this.state.day > 0) {
-            const taxRate = 0.12;
-            const taxAmount = Math.floor(this.state.population * taxRate);
-            
-            if (taxAmount > 0) {
-                this.updateResource('money', taxAmount);
-                this.notify(`💰 Impostos coletados automaticamente: $${taxAmount}`);
-                this.spawnFloater(`+$${taxAmount}`, 100, 50, '#FFD700');
-            }
-        }
-    }
+    computeStats() {
+        const s = this.state;
+        const st = {
+            housing: 0, jobs: 0, energyProd: 0, energyCons: 0,
+            parkCap: 0, recycleCap: 0, industryPollution: 0, greenReduction: 0, upkeep: 0
+        };
 
-    generateMigrants() {
-        let migrantChance = 0;
-        
-        if (this.state.happiness > 70) {
-            migrantChance = 0.3;
-        } else if (this.state.happiness > 50) {
-            migrantChance = 0.15;
-        } else if (this.state.happiness > 30) {
-            migrantChance = 0.05;
+        for (const b of s.buildings) {
+            const d = BUILDINGS[b.type];
+            const m = levelMult(b.level);
+            st.upkeep += d.upkeep * m;
+            st.housing += (d.housing || 0) * m;
+            st.jobs += (d.jobs || 0) * m;
+            st.energyProd += (d.energyOut || 0) * m;
+            st.energyCons += (d.energy || 0) * m;
+            st.parkCap += (d.parkCoverage || 0) * m;
+            st.recycleCap += (d.recycleCapacity || 0) * m;
+            if (d.pollution > 0) st.industryPollution += d.pollution * m;
+            if (d.pollution < 0) st.greenReduction += -d.pollution * m;
         }
-        
-        const jobFactor = this.state.jobsAvailable > this.state.jobsFilled ? 0.2 : 0;
-        const finalChance = migrantChance + jobFactor;
-        
-        if (Math.random() < finalChance) {
-            let migrantCount = 0;
-            if (this.state.happiness > 80) migrantCount = Math.floor(Math.random() * 30) + 20;
-            else if (this.state.happiness > 60) migrantCount = Math.floor(Math.random() * 20) + 10;
-            else migrantCount = Math.floor(Math.random() * 10) + 5;
-            
-            this.state.migrants += migrantCount;
-            
-            if (migrantCount > 15) {
-                this.notify(`👥 ${migrantCount} novos imigrantes chegaram à cidade! Construa casas para abrigá-los.`);
-            }
-        }
-    }
 
-    processMigrants() {
-        if (this.state.migrants > 0 && this.state.population < this.state.housingCapacity) {
-            const availableHousing = this.state.housingCapacity - this.state.population;
-            const migrantsToProcess = Math.min(this.state.migrants, availableHousing);
-            
-            if (migrantsToProcess > 0) {
-                this.state.population += migrantsToProcess;
-                this.state.migrants -= migrantsToProcess;
-                
-                if (migrantsToProcess > 10) {
-                    this.notify(`🏠 ${migrantsToProcess} imigrantes foram acomodados em novas casas!`);
-                }
-            }
-        }
-        
-        const indicator = document.getElementById('migrants-indicator');
-        if (this.state.migrants > 0) {
-            indicator.style.display = 'block';
-            document.getElementById('migrants-count').textContent = this.state.migrants;
-        } else {
-            indicator.style.display = 'none';
-        }
-    }
+        st.housing = Math.floor(st.housing);
+        st.jobs = Math.floor(st.jobs);
 
-    calculateBuildingEffects() {
-        let pollutionDelta = 0;
-        let happinessDelta = 0;
-        let recyclingDelta = 0;
+        const pop = s.population;
+        st.workforce = Math.floor(pop * CONFIG.workforceRatio);
+        st.employed = Math.min(st.workforce, st.jobs);
+        st.unemployed = st.workforce - st.employed;
+        st.unemploymentRate = st.workforce > 0 ? st.unemployed / st.workforce : 0;
+        st.openJobs = st.jobs - st.employed;
 
-        this.state.buildings.forEach(building => {
-            const levelMultiplier = 1 + (building.level - 1) * 0.5;
-            
-            switch (building.type) {
-                case 'factory':
-                    pollutionDelta += this.config.capacities.factory.pollution * levelMultiplier;
-                    happinessDelta -= 0.5 * levelMultiplier;
-                    break;
-                case 'park':
-                    pollutionDelta += this.config.capacities.park.pollution * levelMultiplier;
-                    happinessDelta += this.config.capacities.park.happiness * levelMultiplier;
-                    break;
-                case 'recycle':
-                    pollutionDelta += this.config.capacities.recycle.pollution * levelMultiplier;
-                    recyclingDelta += this.config.capacities.recycle.recycling * levelMultiplier;
-                    break;
-            }
-        });
-        
-        // Penalidade por imigrantes sem casas
-        const migrantPenalty = this.state.migrants * 0.02;
-        happinessDelta -= migrantPenalty;
-        
-        const populationPollution = this.state.population / 2000;
-        pollutionDelta += populationPollution;
-        
-        if (this.state.unemployed > 10) {
-            happinessDelta -= this.state.unemployed * 0.02;
-        }
-        
-        pollutionDelta *= (1 - (this.state.recycling / 200));
-        
-        this.updateResource('pollution', pollutionDelta, 0, 100);
-        this.updateResource('happiness', happinessDelta, 0, 100);
-        this.updateResource('recycling', recyclingDelta * 0.1, 0, 100);
-        
-        const factoryIncome = this.state.jobsFilled * 0.5;
-        this.updateResource('money', factoryIncome);
-    }
+        st.energyOk = st.energyProd >= st.energyCons;
+        st.energyEfficiency = st.energyCons > 0 ? Math.min(1, st.energyProd / st.energyCons) : 1;
+        st.energyShortage = 1 - st.energyEfficiency;               // 0 = sem falta, 1 = sem energia
+        st.severeBlackout = st.energyShortage >= CONFIG.severeShortage;
 
-    updatePopulation() {
-        let naturalGrowth = 0;
-        
-        if (this.state.happiness > 70) {
-            naturalGrowth = 0.1;
-        } else if (this.state.happiness > 50) {
-            naturalGrowth = 0.05;
-        } else if (this.state.happiness > 30) {
-            naturalGrowth = 0.01;
-        } else if (this.state.happiness <= 10) {
-            naturalGrowth = -0.05;
-        }
-        
-        if (this.state.pollution > 60) {
-            naturalGrowth -= 0.03;
-        } else if (this.state.pollution > 40) {
-            naturalGrowth -= 0.01;
-        }
-        
-        if (this.state.energy < 30) {
-            naturalGrowth -= 0.02;
-        }
-        
-        const newPopulation = Math.floor(this.state.population * (1 + naturalGrowth / 100));
-        this.state.population = Math.min(newPopulation, this.state.housingCapacity);
-        
-        if (this.state.population < 10) {
-            this.state.population = 10;
-        }
-    }
+        st.recyclingRate = pop > 0 ? clamp(st.recycleCap / pop * 100 + s.awareness, 0, 100) : 0;
+        st.parkCoverage = pop > 0 ? Math.min(1, st.parkCap / pop) : 1;
 
-    updateResource(resource, delta, min = 0, max = null) {
-        const oldValue = this.state[resource];
-        this.state[resource] += delta;
+        // Vizinhança: média do efeito de parques e indústrias ao redor das casas
+        const houses = s.buildings.filter(b => b.type === 'house');
+        st.neighborhood = houses.length
+            ? clamp(houses.reduce((sum, h) => sum + this.neighborScore(h), 0) / houses.length, -10, 10)
+            : 0;
 
-        if (max !== null && this.state[resource] > max) {
-            this.state[resource] = max;
-        }
-        
-        if (this.state[resource] < min) {
-            this.state[resource] = min;
-        }
-        
-        if (resource === 'money' && this.state.money < 0) {
-            this.state.money = 0;
-        }
-    }
+        // Poluição: indústria + lixo não reciclado − áreas verdes
+        const wastePollution = (pop / 100) * (1 - st.recyclingRate / 100 * 0.8);
+        st.pollutionTarget = clamp(4 + st.industryPollution + wastePollution - st.greenReduction, 0, 100);
 
-    updateEnvironment() {
-        const area = document.getElementById('game-area');
-        const status = document.getElementById('eco-status');
-        
-        if (this.state.pollution < 20) {
-            area.style.background = 'var(--bg-clean)';
-            area.style.filter = 'brightness(1.1)';
-            status.innerHTML = '🌿 Sustentável';
-            status.style.color = '#98FB98';
-        } else if (this.state.pollution < 50) {
-            area.style.background = 'var(--bg-eco)';
-            area.style.filter = 'brightness(1)';
-            status.innerHTML = '⚠️ Moderado';
-            status.style.color = '#FFD700';
-        } else {
-            area.style.background = 'var(--bg-polluted)';
-            area.style.filter = 'brightness(0.8)';
-            status.innerHTML = '☠️ Poluído';
-            status.style.color = '#FF6B6B';
-        }
-        
-        const dayStatus = document.getElementById('day-status');
-        const dayOfWeek = (this.state.day % 7) || 7;
-        
-        const statuses = [
-            'Dia de trabalho', 'Dia de trabalho', 'Dia de trabalho', 
-            'Quase fim de semana', 'Sexta-feira!', 'Final de semana', 
-            'Descanso dominical'
+        // Felicidade: soma de fatores (exibida no tooltip do indicador)
+        const tax = CONFIG.taxes[s.tax];
+        const factors = [
+            ['Base', 50],
+            ['Áreas verdes', 25 * st.parkCoverage],
+            ['Poluição', -s.pollution * 0.35],
+            ['Desemprego', -20 * st.unemploymentRate],
+            ['Falta de energia', -Math.min(25, st.energyShortage * 100)],
+            ['Impostos', tax.happiness],
+            ['Vizinhança', st.neighborhood],
+            ['Fila por moradia', s.migrants > 0 ? -Math.min(10, s.migrants / Math.max(pop, 1) * 30) : 0],
+            ['Campanha', s.campaignDays > 0 ? CONFIG.campaign.happiness : 0]
         ];
-        
-        dayStatus.textContent = statuses[dayOfWeek - 1];
+        st.happinessFactors = factors.filter(([, v]) => Math.abs(v) >= 0.5);
+        st.happinessTarget = clamp(factors.reduce((sum, [, v]) => sum + v, 0), 0, 100);
+
+        // Economia
+        st.residentIncome = pop * CONFIG.incomePerResident * tax.mult;
+        st.workerIncome = st.employed * CONFIG.incomePerWorker * st.energyEfficiency * tax.mult;
+        st.balance = Math.round(st.residentIncome + st.workerIncome - st.upkeep);
+
+        return st;
     }
 
-    build(type) {
-        if (!this.state.running || this.state.paused) return;
+    updatePopulation(st) {
+        const s = this.state;
 
-        const cost = this.config.costs[type];
-        if (this.state.money < cost) {
-            this.notify(`Dinheiro insuficiente! Necessário: $${cost}`, true);
-            this.shakeElement('ui-money');
-            return;
+        // Cidades felizes e com vagas atraem gente nova (que entra numa fila por moradia)
+        if (s.happiness >= 45) {
+            const attract = (s.happiness - 40) / 60 + (st.openJobs > 0 ? 0.3 : 0);
+            const arrivals = Math.round(attract * (10 + s.population * 0.05) * (0.6 + Math.random() * 0.8));
+            s.migrants = Math.min(CONFIG.maxMigrantQueue, s.migrants + arrivals);
         }
 
-        let placed = false;
-        let attempts = 0;
-        const maxAttempts = 50;
+        // Parte da fila desiste de esperar
+        s.migrants = Math.floor(s.migrants * 0.92);
 
-        while (!placed && attempts < maxAttempts) {
-            const col = Math.floor(Math.random() * this.config.gridCols);
-            const row = Math.floor(Math.random() * this.config.gridRows);
-            
-            const isOccupied = this.state.buildings.some(b => 
-                b.col === col && b.row === row
-            );
-            
-            if (!isOccupied) {
-                if (this.addBuilding(type, col, row)) {
-                    this.updateResource('money', -cost);
-                    
-                    this.state.eventConstructionCounters[type]++;
-                    
-                    this.notify(`${this.getBuildingName(type)} construído!`);
-                    
-                    // Recalcula capacidades para a nova construção valer imediatamente
-                    this.calculateCapacities();
+        // Quem tem casa disponível se muda
+        const moveIn = clamp(st.housing - s.population, 0, s.migrants);
+        s.population += moveIn;
+        s.migrants -= moveIn;
 
-                    if (type === 'house' && this.state.migrants > 0) {
-                        this.processMigrants();
-                    }
+        // Cidades infelizes perdem moradores
+        if (s.happiness < 30) {
+            const leaving = Math.ceil(s.population * 0.03);
+            s.population -= leaving;
+            if (s.day % 3 === 0) this.toast(`😞 ${plural(leaving, 'morador deixou', 'moradores deixaram')} a cidade por insatisfação.`, 'warn');
+        }
 
-                    // Atualiza na hora o progresso dos eventos e o estado dos botões
-                    this.renderActiveEvents();
-                    this.updateUI();
+        // Ninguém mora sem casa (ex.: depois de uma demolição)
+        s.population = clamp(s.population, 0, st.housing);
+    }
 
-                    placed = true;
-                }
+    neighborScore(house) {
+        let score = 0;
+        for (const o of this.state.buildings) {
+            if (o === house) continue;
+            if (Math.abs(o.col - house.col) <= 1 && Math.abs(o.row - house.row) <= 1) {
+                if (o.type === 'park') score += 3;
+                else if (o.type === 'factory') score -= 4;
             }
-            attempts++;
         }
-
-        if (!placed) {
-            this.notify("Não há espaço disponível para construção!", true);
-        }
+        return score;
     }
 
-    addBuilding(type, col, row) {
-        // ID inteiro: IDs com ponto decimal quebravam o querySelector do upgrade
-        this.nextBuildingId = (this.nextBuildingId || 0) + 1;
-        const building = {
-            id: this.nextBuildingId,
-            type: type,
-            col: col,
-            row: row,
-            level: 1,
-            name: this.getBuildingName(type),
-            icon: this.getBuildingIcon(type),
-            color: this.getBuildingColor(type)
-        };
-
-        this.state.buildings.push(building);
-        this.renderBuilding(building);
-        return true;
-    }
-
-    getBuildingName(type) {
-        const names = {
-            house: 'Residencial',
-            factory: 'Indústria',
-            solar: 'Energia Solar',
-            park: 'Parque',
-            recycle: 'Centro de Reciclagem'
-        };
-        return names[type] || 'Edifício';
-    }
-
-    getBuildingIcon(type) {
-        const icons = {
-            house: '🏠',
-            factory: '🏭',
-            solar: '☀️',
-            park: '🌳',
-            recycle: '♻️'
-        };
-        return icons[type] || '🏢';
-    }
-
-    getBuildingColor(type) {
-        const colors = {
-            house: '#3498db',
-            factory: '#e74c3c',
-            solar: '#f1c40f',
-            park: '#2ecc71',
-            recycle: '#9b59b6'
-        };
-        return colors[type] || '#95a5a6';
-    }
-
-    renderBuilding(building) {
-        const gameGrid = document.getElementById('game-grid');
-        const element = document.createElement('div');
-        
-        element.className = 'building';
-        element.id = `building-${building.id}`;
-        element.style.left = `${building.col * this.config.gridSize + 5}px`;
-        element.style.top = `${building.row * this.config.gridSize + 5}px`;
-        element.style.color = building.color;
-        
-        element.innerHTML = `
-            <div class="b-icon">${building.icon}</div>
-            <div class="b-level">${building.level}</div>
-            <div class="b-name">${building.name}</div>
-        `;
-        
-        element.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.selectBuilding(building);
-        });
-        
-        gameGrid.appendChild(element);
-        
-        element.style.transform = 'scale(0)';
-        setTimeout(() => {
-            element.style.transform = 'scale(1)';
-        }, 10);
-    }
-
-    selectBuilding(building) {
-        document.querySelectorAll('.building.selected').forEach(el => {
-            el.classList.remove('selected');
-        });
-        
-        const element = document.getElementById(`building-${building.id}`);
-        if (element) {
-            element.classList.add('selected');
-            this.state.selectedBuilding = building;
-            this.notify(`${building.name} selecionado. Nível ${building.level}`);
+    updateEvents() {
+        for (const e of [...this.state.events]) {
+            e.daysLeft--;
+            if (e.daysLeft <= 0) this.resolveEvent(e, false, 'o prazo acabou');
         }
     }
 
-    upgradeSelected() {
-        if (!this.state.selectedBuilding) {
-            this.notify("Selecione um edifício para melhorar!", true);
-            return;
-        }
+    maybeSpawnEvent() {
+        const s = this.state;
+        if (s.day < 6 || s.events.length >= 2 || s.day - s.lastEventDay < 4) return;
+        if (Math.random() > 0.2) return;
 
-        const building = this.state.selectedBuilding;
-        const upgradeCost = Math.floor(this.config.costs[building.type] * 
-            Math.pow(this.config.costs.upgradeFactor, building.level - 1));
+        const pool = EVENT_TEMPLATES.filter(t => !s.events.some(e => e.templateId === t.id) && t.when(this));
+        if (!pool.length) return;
 
-        if (this.state.money < upgradeCost) {
-            this.notify(`Dinheiro insuficiente! Necessário: $${upgradeCost}`, true);
-            return;
-        }
+        const t = pool[Math.floor(Math.random() * pool.length)];
+        s.events.push({ uid: s.nextEventUid++, templateId: t.id, progress: 0, daysLeft: t.days });
+        s.lastEventDay = s.day;
+        this.toast(`<strong>${t.icon} ${t.title}</strong><br>${t.description}`, 'warn', 6000);
+    }
 
-        if (confirm(`Melhorar ${building.name} para nível ${building.level + 1} por $${upgradeCost}?`)) {
-            this.updateResource('money', -upgradeCost);
-            building.level++;
-            
-            const levelElement = document.querySelector(`#building-${building.id} .b-level`);
-            if (levelElement) {
-                levelElement.textContent = building.level;
-            }
-            
-            this.calculateCapacities();
-            this.updateUI();
-            this.notify(`${building.name} melhorado para nível ${building.level}!`);
-            this.spawnFloater('⬆️ Nível ' + building.level, 
-                building.col * this.config.gridSize + 40, 
-                building.row * this.config.gridSize + 40,
-                '#FFD700');
+    progressEvents(type) {
+        for (const e of [...this.state.events]) {
+            const t = EVENT_BY_ID[e.templateId];
+            if (!t.types.includes(type)) continue;
+            e.progress++;
+            if (e.progress >= t.count) this.resolveEvent(e, true);
         }
     }
 
-    launchCampaign() {
-        if (this.state.campaignCooldown > 0) {
-            this.notify(`Campanha só pode ser realizada a cada 5 dias. Aguarde ${this.state.campaignCooldown} dias.`, true);
-            return;
+    resolveEvent(e, success, reason = '') {
+        const s = this.state;
+        const t = EVENT_BY_ID[e.templateId];
+        s.events = s.events.filter(x => x !== e);
+        if (success) {
+            this.applyEffects(t.reward);
+            s.eventsResolved++;
+            this.toast(`✅ <strong>${t.title}</strong> resolvido! ${effectsText(t.reward)}`, 'success');
+        } else {
+            this.applyEffects(t.penalty);
+            s.eventsFailed++;
+            this.toast(`❌ <strong>${t.title}</strong>: ${reason}. ${effectsText(t.penalty)}`, 'danger');
         }
-
-        const cost = this.config.costs.campaign;
-        
-        if (this.state.money < cost) {
-            this.notify(`Dinheiro insuficiente! Necessário: $${cost}`, true);
-            return;
-        }
-
-        this.updateResource('money', -cost);
-        this.updateResource('happiness', 10);
-        this.updateResource('pollution', -3);
-        this.updateResource('recycling', 3);
-        
-        this.state.campaignCooldown = 5;
-        document.getElementById('campaign-cooldown').style.display = 'block';
-        document.getElementById('campaign-cooldown').textContent = '5 dias';
-        
-        this.notify("📢 Campanha de conscientização realizada!");
-        this.spawnParticles(15, '#98FB98');
     }
 
-    setupMissions() {
-        this.state.missions = [
-            { id: 1, text: "Reduza a poluição abaixo de 20%", check: () => this.state.pollution < 20, reward: 3000, done: false },
-            { id: 2, text: "Alcance 75% de felicidade", check: () => this.state.happiness >= 75, reward: 2500, done: false },
-            { id: 3, text: "Tenha 3 parques na cidade", check: () => this.state.buildings.filter(b => b.type === 'park').length >= 3, reward: 4000, done: false },
-            { id: 4, text: "Alcance 40% de reciclagem", check: () => this.state.recycling >= 40, reward: 3500, done: false },
-            { id: 5, text: "Tenha população acima de 500", check: () => this.state.population >= 500, reward: 5000, done: false },
-            { id: 6, text: "Construa uma indústria para criar empregos", check: () => this.state.buildings.filter(b => b.type === 'factory').length >= 1, reward: 4000, done: false },
-            { id: 7, text: "Tenha 50% da população empregada", check: () => (this.state.jobsFilled / this.state.population) >= 0.5, reward: 6000, done: false }
-        ];
-        
-        this.renderMissions();
+    applyEffects(fx) {
+        const s = this.state;
+        if (fx.money) s.money += fx.money;
+        if (fx.happiness) s.happiness = clamp(s.happiness + fx.happiness, 0, 100);
+        if (fx.pollution) s.pollution = clamp(s.pollution + fx.pollution, 0, 100);
+        if (fx.migrants) s.migrants = Math.min(CONFIG.maxMigrantQueue, s.migrants + fx.migrants);
     }
 
     checkMissions() {
-        this.state.missions.forEach(mission => {
-            if (!mission.done && mission.check()) {
-                mission.done = true;
-                this.updateResource('money', mission.reward);
-                this.notify(`🎯 Missão concluída: ${mission.text}! +$${mission.reward}`);
-                this.spawnFloater(`+$${mission.reward}`, 300, 50, '#FFD700');
-                this.renderMissions();
+        const s = this.state;
+        for (const m of MISSIONS) {
+            if (s.missionsDone.includes(m.id)) continue;
+            const [current, target] = m.progress(this);
+            if (current >= target) {
+                s.missionsDone.push(m.id);
+                s.money += m.reward;
+                this.toast(`🎯 Missão cumprida: <strong>${m.text}</strong> · +${money(m.reward)}`, 'success', 5000);
+            }
+        }
+    }
+
+    checkGameOver() {
+        const s = this.state;
+        const st = this.stats;
+        const g = CONFIG.graceDays;
+        const k = s.streaks;
+
+        k.pollution = s.pollution >= CONFIG.limits.pollution ? k.pollution + 1 : 0;
+        k.happiness = s.happiness <= CONFIG.limits.happiness ? k.happiness + 1 : 0;
+        k.blackout = st.severeBlackout ? k.blackout + 1 : 0;
+        k.debt = s.money < 0 ? k.debt + 1 : 0;
+
+        if (k.pollution >= g.pollution) return this.endGame('pollution');
+        if (k.happiness >= g.happiness) return this.endGame('happiness');
+        if (k.blackout >= g.blackout) return this.endGame('blackout');
+        if (k.debt >= g.debt) return this.endGame('debt');
+        if (s.population < CONFIG.minPopulation) return this.endGame('exodus');
+        if (s.day >= CONFIG.maxDays) return this.endGame('victory');
+
+        // Avisos no primeiro dia de cada crise
+        if (k.blackout === 1) this.toast('⚡ <strong>Apagões graves!</strong> Construa uma usina solar antes que a cidade pare.', 'danger', 6000);
+        if (k.debt === 1) this.toast('💸 <strong>Orçamento negativo!</strong> Aumente os impostos ou demola construções caras.', 'danger', 6000);
+        if (k.pollution === 1) this.toast('☠️ <strong>Poluição crítica!</strong> Construa parques e centros de reciclagem já.', 'danger', 6000);
+        if (k.happiness === 1) this.toast('😡 <strong>Moradores à beira da revolta!</strong>', 'danger', 6000);
+        return false;
+    }
+
+    computeScore() {
+        const s = this.state;
+        const st = this.stats;
+        const parts = [
+            { label: '🌿 Meio ambiente', value: 100 - s.pollution, weight: 0.2 },
+            { label: '😊 Felicidade', value: s.happiness, weight: 0.2 },
+            { label: '👥 População', value: Math.min(100, s.population / 15), weight: 0.25 },
+            { label: '💼 Emprego', value: st.workforce ? st.employed / st.workforce * 100 : 0, weight: 0.15 },
+            { label: '♻️ Reciclagem', value: st.recyclingRate, weight: 0.1 }
+        ];
+        let score = parts.reduce((sum, p) => sum + p.value * p.weight, 0);
+        score += Math.min(5, s.eventsResolved);
+        score += s.missionsDone.length / MISSIONS.length * 5;
+        // Derrota: a nota é proporcional ao tempo de mandato cumprido
+        if (s.day < CONFIG.maxDays) score *= s.day / CONFIG.maxDays;
+        score = Math.round(clamp(score, 0, 100));
+        const grade = score >= 85 ? 'S' : score >= 70 ? 'A' : score >= 55 ? 'B' : score >= 40 ? 'C' : score >= 25 ? 'D' : 'F';
+        return { score, grade, parts };
+    }
+
+    endGame(reason) {
+        this.ui.over = true;
+        this.ui.running = false;
+        clearInterval(this.ui.timer);
+        this.ui.timer = null;
+        this.clearSave();
+        this.refresh();
+
+        const ending = ENDINGS[reason];
+        const { score, grade, parts } = this.computeScore();
+        const best = this.getBest();
+        const isRecord = score > best;
+        if (isRecord) localStorage.setItem(CONFIG.bestKey, String(score));
+
+        const s = this.state;
+        const st = this.stats;
+        $('end-icon').textContent = ending.icon;
+        $('end-title').textContent = ending.title;
+        $('end-msg').textContent = reason === 'victory'
+            ? ending.msg
+            : `${ending.msg} Você chegou ao dia ${s.day}.`;
+        $('end-grade').textContent = grade;
+        $('end-grade').className = `score-grade grade-${grade}`;
+        $('end-score').textContent = score;
+        $('end-best').textContent = isRecord ? '🏅 Novo recorde!' : best > 0 ? `Recorde: ${best}` : '';
+
+        $('end-breakdown').innerHTML = parts.map(p => {
+            const cls = p.value >= 60 ? 'good' : p.value >= 35 ? 'warn' : 'bad';
+            return `<div>
+                <div class="stat-head"><span>${p.label}</span><span class="stat-value">${fmt(p.value)}</span></div>
+                <div class="meter"><div class="meter-fill ${cls}" style="width:${clamp(p.value, 0, 100)}%"></div></div>
+            </div>`;
+        }).join('');
+
+        const items = [
+            [fmt(s.population), 'habitantes'],
+            [money(s.money), 'em caixa'],
+            [`${fmt(s.happiness)}%`, 'felicidade'],
+            [`${fmt(s.pollution)}%`, 'poluição'],
+            [fmt(s.buildings.length), 'construções'],
+            [`${fmt(st.employed)}/${fmt(st.workforce)}`, 'empregados'],
+            [`${s.missionsDone.length}/${MISSIONS.length}`, 'missões'],
+            [fmt(s.eventsResolved), 'eventos resolvidos']
+        ];
+        $('end-stats').innerHTML = items.map(([v, l]) => `<div><strong>${v}</strong><span>${l}</span></div>`).join('');
+
+        $('end-screen').classList.remove('hidden');
+        return true;
+    }
+
+    /* ===== Ações do jogador ===== */
+
+    addBuilding(type, col, row) {
+        const b = { id: this.state.nextId++, type, col, row, level: 1 };
+        this.state.buildings.push(b);
+        return b;
+    }
+
+    buildingAt(col, row) {
+        return this.state.buildings.find(b => b.col === col && b.row === row);
+    }
+
+    count(type) {
+        return this.state.buildings.filter(b => b.type === type).length;
+    }
+
+    selected() {
+        return this.state.buildings.find(b => b.id === this.ui.selectedId) || null;
+    }
+
+    setTool(type) {
+        if (!this.ui.running) return;
+        this.ui.tool = type && this.ui.tool !== type ? type : null;
+        if (this.ui.tool) this.ui.selectedId = null;
+        this.updatePreview();
+        this.renderToolbar();
+        this.renderHint();
+        this.renderMap();
+        this.renderSelection();
+    }
+
+    onCellClick(col, row) {
+        if (!this.ui.running) return;
+        const b = this.buildingAt(col, row);
+        if (this.ui.tool) {
+            if (b) this.toast('Esse espaço já está ocupado.', 'warn', 2500);
+            else this.place(this.ui.tool, col, row);
+            return;
+        }
+        this.select(b ? b.id : null);
+    }
+
+    place(type, col, row) {
+        const d = BUILDINGS[type];
+        if (this.state.money < d.cost) {
+            this.toast(`Dinheiro insuficiente: ${d.name} custa ${money(d.cost)}.`, 'danger', 3000);
+            this.shake('treasury');
+            return;
+        }
+        this.state.money -= d.cost;
+        const b = this.addBuilding(type, col, row);
+        this.ui.justBuilt = b.id;
+        this.progressEvents(type);
+        this.refresh();
+        this.floater(col, row, `−${money(d.cost)}`, 'neg');
+        this.updatePreview();
+    }
+
+    select(id) {
+        this.ui.selectedId = id;
+        this.ui.demolishArmed = false;
+        this.renderMap();
+        this.renderSelection();
+        if (id && window.innerWidth <= 1020) $('panel-right').classList.add('open');
+    }
+
+    upgradeCost(b) {
+        return Math.round(BUILDINGS[b.type].cost * 0.8 * b.level);
+    }
+
+    refundValue(b) {
+        return Math.round(BUILDINGS[b.type].cost * CONFIG.demolishRefund * levelMult(b.level));
+    }
+
+    upgradeSelected() {
+        const b = this.selected();
+        if (!b || b.level >= CONFIG.maxLevel) return;
+        const cost = this.upgradeCost(b);
+        if (this.state.money < cost) {
+            this.toast(`Dinheiro insuficiente: a melhoria custa ${money(cost)}.`, 'danger', 3000);
+            this.shake('treasury');
+            return;
+        }
+        this.state.money -= cost;
+        b.level++;
+        this.refresh();
+        this.floater(b.col, b.row, `⬆ Nível ${b.level}`, 'pos');
+        this.toast(`${BUILDINGS[b.type].icon} ${BUILDINGS[b.type].name} melhorado para o nível ${b.level}.`, 'success', 2500);
+    }
+
+    demolishSelected() {
+        const b = this.selected();
+        if (!b) return;
+        // Primeiro clique arma, segundo confirma
+        if (!this.ui.demolishArmed) {
+            this.ui.demolishArmed = true;
+            this.renderSelection();
+            clearTimeout(this.demolishTimer);
+            this.demolishTimer = setTimeout(() => {
+                this.ui.demolishArmed = false;
+                this.renderSelection();
+            }, 3000);
+            return;
+        }
+        clearTimeout(this.demolishTimer);
+        const refund = this.refundValue(b);
+        this.state.buildings = this.state.buildings.filter(x => x !== b);
+        this.state.money += refund;
+        this.ui.selectedId = null;
+        this.ui.demolishArmed = false;
+        this.refresh();
+        this.floater(b.col, b.row, `+${money(refund)}`, 'pos');
+    }
+
+    setTax(level) {
+        if (!this.ui.running || !CONFIG.taxes[level]) return;
+        this.state.tax = level;
+        this.refresh();
+    }
+
+    launchCampaign() {
+        const s = this.state;
+        const c = CONFIG.campaign;
+        if (!this.ui.running || s.campaignCooldown > 0) return;
+        if (s.money < c.cost) {
+            this.toast(`Dinheiro insuficiente: a campanha custa ${money(c.cost)}.`, 'danger', 3000);
+            this.shake('treasury');
+            return;
+        }
+        s.money -= c.cost;
+        s.campaignDays = c.duration;
+        s.campaignCooldown = c.cooldown;
+        s.awareness = Math.min(c.maxAwareness, s.awareness + c.awareness);
+        this.toast('📢 Campanha lançada! Os moradores estão mais animados e reciclando mais.', 'success');
+        this.refresh();
+    }
+
+    /* ===== Salvamento ===== */
+
+    save() {
+        try {
+            localStorage.setItem(CONFIG.saveKey, JSON.stringify(this.state));
+        } catch (e) { /* armazenamento indisponível: segue sem salvar */ }
+    }
+
+    loadSave() {
+        try {
+            const data = JSON.parse(localStorage.getItem(CONFIG.saveKey));
+            if (data && data.version === 1 && Array.isArray(data.buildings) && data.day < CONFIG.maxDays) {
+                return Object.assign(Game.initialState(), data);
+            }
+        } catch (e) { /* save corrompido */ }
+        return null;
+    }
+
+    clearSave() {
+        try { localStorage.removeItem(CONFIG.saveKey); } catch (e) { /* ignora */ }
+    }
+
+    getBest() {
+        return Number(localStorage.getItem(CONFIG.bestKey)) || 0;
+    }
+
+    /* ===== Interface: montagem ===== */
+
+    buildMap() {
+        const map = $('map');
+        map.style.setProperty('--cols', CONFIG.cols);
+        map.style.setProperty('--rows', CONFIG.rows);
+        for (let row = 0; row < CONFIG.rows; row++) {
+            for (let col = 0; col < CONFIG.cols; col++) {
+                const cell = document.createElement('div');
+                cell.className = 'cell' + ((row + col) % 2 ? ' alt' : '');
+                cell.dataset.col = col;
+                cell.dataset.row = row;
+                map.appendChild(cell);
+                this.cells.push(cell);
+            }
+        }
+
+        map.addEventListener('click', e => {
+            const cell = e.target.closest('.cell');
+            if (cell) this.onCellClick(+cell.dataset.col, +cell.dataset.row);
+        });
+        map.addEventListener('mouseover', e => {
+            const cell = e.target.closest('.cell');
+            if (cell === this.ui.hoverCell) return;
+            this.ui.hoverCell = cell;
+            this.updatePreview();
+        });
+        map.addEventListener('mouseleave', () => {
+            this.ui.hoverCell = null;
+            this.updatePreview();
+        });
+        map.addEventListener('contextmenu', e => {
+            if (this.ui.tool) {
+                e.preventDefault();
+                this.setTool(null);
             }
         });
+
+        new ResizeObserver(() => this.fitMap()).observe($('map-wrap'));
+    }
+
+    buildToolbar() {
+        const bar = $('toolbar');
+        bar.innerHTML = BUILD_ORDER.map((type, i) => {
+            const d = BUILDINGS[type];
+            return `<button class="tool" data-type="${type}" style="--b-color:${d.color}" title="${d.name} (tecla ${i + 1})">
+                <span class="tool-key">${i + 1}</span>
+                <span class="tool-icon">${d.icon}</span>
+                <span class="tool-name">${d.name}</span>
+                <span class="tool-cost">${money(d.cost)}</span>
+            </button>`;
+        }).join('');
+        bar.addEventListener('click', e => {
+            const btn = e.target.closest('.tool');
+            if (btn) this.setTool(btn.dataset.type);
+        });
+        bar.addEventListener('mouseover', e => {
+            const btn = e.target.closest('.tool');
+            if (btn) this.renderHint(btn.dataset.type);
+        });
+        bar.addEventListener('mouseleave', () => this.renderHint());
+        this.renderHint();
+    }
+
+    bindEvents() {
+        $('btn-new').addEventListener('click', () => this.newGame());
+        $('btn-continue').addEventListener('click', () => this.continueGame());
+        $('btn-restart').addEventListener('click', () => this.newGame());
+
+        document.querySelectorAll('.speed-btn').forEach(btn =>
+            btn.addEventListener('click', () => this.setSpeed(Number(btn.dataset.speed))));
+
+        $('tax-control').addEventListener('click', e => {
+            const btn = e.target.closest('button[data-tax]');
+            if (btn) this.setTax(btn.dataset.tax);
+        });
+        $('btn-campaign').addEventListener('click', () => this.launchCampaign());
+
+        $('selection-card').addEventListener('click', e => {
+            const act = e.target.closest('[data-act]')?.dataset.act;
+            if (act === 'upgrade') this.upgradeSelected();
+            if (act === 'demolish') this.demolishSelected();
+            if (act === 'close') this.select(null);
+        });
+
+        $('events-list').addEventListener('click', e => {
+            const uid = Number(e.target.closest('[data-refuse]')?.dataset.refuse);
+            const ev = this.state.events.find(x => x.uid === uid);
+            if (ev) {
+                this.resolveEvent(ev, false, 'você recusou');
+                this.refresh();
+            }
+        });
+
+        // Painéis laterais em telas pequenas
+        $('toggle-left').addEventListener('click', e => {
+            e.stopPropagation();
+            $('panel-right').classList.remove('open');
+            $('panel-left').classList.toggle('open');
+        });
+        $('toggle-right').addEventListener('click', e => {
+            e.stopPropagation();
+            $('panel-left').classList.remove('open');
+            $('panel-right').classList.toggle('open');
+        });
+        $('map-wrap').addEventListener('click', () => {
+            $('panel-left').classList.remove('open');
+            if (!this.ui.selectedId) $('panel-right').classList.remove('open');
+        });
+
+        document.addEventListener('keydown', e => {
+            if (!this.ui.running || e.ctrlKey || e.metaKey || e.altKey) return;
+            const index = Number(e.key) - 1;
+            if (index >= 0 && index < BUILD_ORDER.length) {
+                this.setTool(BUILD_ORDER[index]);
+            } else if (e.key === ' ') {
+                e.preventDefault();
+                this.togglePause();
+            } else if (e.key === 'Escape') {
+                if (this.ui.tool) this.setTool(null);
+                else this.select(null);
+            }
+        });
+
+        // Pausa sozinho quando a aba fica em segundo plano
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden && this.ui.running && this.ui.speed > 0) this.setSpeed(0);
+        });
+    }
+
+    showStartScreen() {
+        const saved = this.loadSave();
+        const btn = $('btn-continue');
+        btn.hidden = !saved;
+        if (saved) btn.textContent = `▶ Continuar · Dia ${saved.day}`;
+        const best = this.getBest();
+        $('best-start').textContent = best > 0 ? `🏅 Seu recorde: ${best} pontos` : '';
+        this.fitMap();
+        this.refresh();
+    }
+
+    fitMap() {
+        const rect = $('map-wrap').getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const size = Math.floor(Math.min((rect.width - 24) / CONFIG.cols, (rect.height - 24) / CONFIG.rows));
+        $('map').style.setProperty('--cell', clamp(size, 30, 96) + 'px');
+    }
+
+    /* ===== Interface: renderização ===== */
+
+    refresh() {
+        this.stats = this.computeStats();
+        if (this.ui.running) {
+            this.checkMissions();
+            this.stats = this.computeStats();
+            // Salva também após ações do jogador, não só na virada do dia
+            this.save();
+        }
+        this.renderTopbar();
+        this.renderStats();
+        this.renderLedger();
+        this.renderControls();
+        this.renderMap();
+        this.renderToolbar();
+        this.renderHint();
+        this.renderSelection();
+        this.renderEvents();
+        this.renderMissions();
+        this.renderAlerts();
+    }
+
+    renderTopbar() {
+        const s = this.state;
+        $('ui-day').textContent = s.day;
+        $('ui-week').textContent = Math.ceil(s.day / 7);
+        $('day-fill').style.width = `${s.day / CONFIG.maxDays * 100}%`;
+
+        const moneyEl = $('ui-money');
+        moneyEl.textContent = money(s.money);
+        moneyEl.classList.toggle('negative', s.money < 0);
+
+        const bal = this.stats.balance;
+        const balEl = $('ui-balance');
+        balEl.textContent = `${bal >= 0 ? '+' : '−'}${money(Math.abs(bal))}/dia`;
+        balEl.className = `treasury-delta ${bal >= 0 ? 'up' : 'down'}`;
+    }
+
+    renderSpeed() {
+        document.querySelectorAll('.speed-btn').forEach(btn =>
+            btn.classList.toggle('active', Number(btn.dataset.speed) === this.ui.speed));
+        $('map-area').classList.toggle('paused', this.ui.running && this.ui.speed === 0);
+    }
+
+    renderStats() {
+        const s = this.state;
+        const st = this.stats;
+        const trend = (current, target, goodWhenUp) => {
+            const diff = target - current;
+            if (Math.abs(diff) < 1) return '<span>Estável</span>';
+            const up = diff > 0;
+            const good = up === goodWhenUp;
+            return `<span class="${good ? 'up' : 'down'}">${up ? '▲' : '▼'} indo para ${fmt(target)}%</span>`;
+        };
+        const meter = (id, pct, cls) => {
+            const el = $(id);
+            el.style.width = `${clamp(pct, 0, 100)}%`;
+            el.className = `meter-fill ${cls}`;
+        };
+        const level = (v, good, warn) => (v >= good ? 'good' : v >= warn ? 'warn' : 'bad');
+
+        // População
+        $('ui-population').textContent = fmt(s.population);
+        meter('bar-population', st.housing ? s.population / st.housing * 100 : 0, 'info');
+        $('sub-population').innerHTML = s.migrants > 0 && s.population >= st.housing
+            ? `<span class="alert">${plural(s.migrants, 'pessoa', 'pessoas')} na fila por moradia</span>`
+            : `Moradias: ${fmt(s.population)}/${fmt(st.housing)}`;
+
+        // Felicidade
+        $('ui-happiness').textContent = `${fmt(s.happiness)}%`;
+        meter('bar-happiness', s.happiness, level(s.happiness, 60, 30));
+        $('sub-happiness').innerHTML = trend(s.happiness, st.happinessTarget, true);
+        $('stat-happiness').title = 'Fatores da felicidade:\n' +
+            st.happinessFactors.map(([k, v]) => `${k}: ${signed(v)}`).join('\n');
+
+        // Poluição
+        $('ui-pollution').textContent = `${fmt(s.pollution)}%`;
+        meter('bar-pollution', s.pollution, s.pollution < 35 ? 'good' : s.pollution < 65 ? 'warn' : 'bad');
+        $('sub-pollution').innerHTML = trend(s.pollution, st.pollutionTarget, false);
+
+        // Energia
+        const usage = st.energyProd > 0 ? st.energyCons / st.energyProd * 100 : (st.energyCons > 0 ? 100 : 0);
+        $('ui-energy').textContent = `${fmtDec(st.energyCons)}/${fmt(st.energyProd)} MW`;
+        meter('bar-energy', usage, usage < 75 ? 'good' : usage <= 100 ? 'warn' : 'bad');
+        $('sub-energy').innerHTML = st.energyOk
+            ? `Sobram ${fmtDec(st.energyProd - st.energyCons)} MW`
+            : `<span class="alert">Déficit de ${fmtDec(st.energyCons - st.energyProd)} MW!</span>`;
+
+        // Empregos
+        const employment = st.workforce ? st.employed / st.workforce * 100 : 100;
+        $('ui-jobs').textContent = `${fmt(st.employed)}/${fmt(st.workforce)}`;
+        meter('bar-jobs', employment, level(employment, 85, 60));
+        $('sub-jobs').innerHTML = st.unemployed > 0
+            ? `${plural(st.unemployed, 'desempregado', 'desempregados')}`
+            : `${plural(st.openJobs, 'vaga aberta', 'vagas abertas')}`;
+
+        // Reciclagem
+        $('ui-recycling').textContent = `${fmt(st.recyclingRate)}%`;
+        meter('bar-recycling', st.recyclingRate, level(st.recyclingRate, 60, 25));
+        $('sub-recycling').textContent = s.awareness > 0
+            ? `Inclui +${fmt(s.awareness)}% de conscientização`
+            : 'Lixo reciclado pela cidade';
+    }
+
+    renderLedger() {
+        const st = this.stats;
+        const rows = [
+            ['Impostos dos moradores', st.residentIncome],
+            ['Impostos dos trabalhadores', st.workerIncome],
+            ['Manutenção', -st.upkeep]
+        ];
+        $('ledger').innerHTML = rows.map(([k, v]) =>
+            `<dt>${k}</dt><dd class="${v >= 0 ? 'pos' : 'neg'}">${v >= 0 ? '+' : ''}${money(v)}</dd>`).join('') +
+            `<dt class="total">Saldo por dia</dt><dd class="total ${st.balance >= 0 ? 'pos' : 'neg'}">${st.balance >= 0 ? '+' : ''}${money(st.balance)}</dd>`;
+    }
+
+    renderControls() {
+        const s = this.state;
+        document.querySelectorAll('#tax-control button').forEach(btn =>
+            btn.classList.toggle('active', btn.dataset.tax === s.tax));
+        $('tax-hint').textContent = CONFIG.taxes[s.tax].hint;
+
+        const c = CONFIG.campaign;
+        const btn = $('btn-campaign');
+        if (s.campaignCooldown > 0) {
+            btn.disabled = true;
+            btn.textContent = `📢 Disponível em ${plural(s.campaignCooldown, 'dia', 'dias')}`;
+        } else {
+            btn.disabled = s.money < c.cost;
+            btn.textContent = `📢 Lançar campanha · ${money(c.cost)}`;
+        }
+    }
+
+    renderMap() {
+        const byCell = new Map(this.state.buildings.map(b => [b.row * CONFIG.cols + b.col, b]));
+        this.cells.forEach((cell, i) => {
+            const b = byCell.get(i);
+            const selected = !!b && b.id === this.ui.selectedId;
+            const key = b ? `${b.id}:${b.type}:${b.level}:${selected}` : '';
+            if (cell.dataset.key === key && b?.id !== this.ui.justBuilt) return;
+            cell.dataset.key = key;
+            cell.classList.toggle('has-building', !!b);
+            cell.classList.toggle('selected', selected);
+            if (!b) {
+                cell.innerHTML = '';
+                cell.removeAttribute('title');
+                return;
+            }
+            const d = BUILDINGS[b.type];
+            cell.style.setProperty('--b-color', d.color);
+            cell.title = `${d.name} · nível ${b.level}`;
+            const anim = b.id === this.ui.justBuilt ? ' just-built' : '';
+            cell.innerHTML = `<div class="building${anim}">
+                <span class="b-icon">${d.icon}</span>
+                ${b.level > 1 ? `<span class="b-level">${b.level}</span>` : ''}
+            </div>`;
+        });
+        this.ui.justBuilt = null;
+
+        const map = $('map');
+        map.style.setProperty('--smog', (this.state.pollution / 100).toFixed(2));
+        map.classList.toggle('placing', !!this.ui.tool);
+    }
+
+    updatePreview() {
+        this.cells.forEach(c => {
+            c.classList.remove('preview-ok', 'preview-bad');
+            delete c.dataset.ghost;
+        });
+        const cell = this.ui.hoverCell;
+        if (!cell || !this.ui.tool || !this.ui.running) return;
+        const d = BUILDINGS[this.ui.tool];
+        const occupied = !!this.buildingAt(+cell.dataset.col, +cell.dataset.row);
+        const ok = !occupied && this.state.money >= d.cost;
+        this.renderHint();
+        cell.classList.add(ok ? 'preview-ok' : 'preview-bad');
+        if (!occupied) cell.dataset.ghost = d.icon;
+    }
+
+    renderToolbar() {
+        document.querySelectorAll('.tool').forEach(btn => {
+            const type = btn.dataset.type;
+            btn.classList.toggle('active', this.ui.tool === type);
+            btn.classList.toggle('cant-afford', this.state.money < BUILDINGS[type].cost);
+        });
+    }
+
+    renderHint(hoverType) {
+        const type = hoverType || this.ui.tool;
+        const el = $('tool-hint');
+        if (!type) {
+            el.innerHTML = '<span>Escolha uma construção (teclas <kbd>1</kbd>–<kbd>5</kbd>) e clique em um espaço livre. Clique num edifício para melhorar ou demolir.</span>';
+            return;
+        }
+        const d = BUILDINGS[type];
+        const fx = effectList(type).map(([k, v]) => `<span>${k} <b>${v}</b></span>`).join('');
+        const neighbor = type === 'park' ? '<span>🏘️ Casas vizinhas <b>+3 😊</b></span>'
+            : type === 'factory' ? '<span>🏘️ Casas vizinhas <b>−4 😊</b></span>' : '';
+        const action = this.ui.tool === type
+            ? '<em>Clique no mapa para construir · <kbd>Esc</kbd> cancela</em>'
+            : '';
+        // Avisa se a construção vai deixar a cidade sem energia
+        const st = this.stats;
+        const willBlackout = d.energy && st.energyCons + d.energy > st.energyProd;
+        const warning = willBlackout
+            ? `<span class="hint-warn">⚠️ Vai faltar energia: construa uma usina solar antes</span>`
+            : '';
+        el.innerHTML = `<strong>${d.icon} ${d.name} · ${money(d.cost)}</strong>${fx}${neighbor}${warning}${action}`;
+    }
+
+    renderSelection() {
+        const card = $('selection-card');
+        const b = this.selected();
+        if (!b) {
+            card.hidden = true;
+            card.innerHTML = '';
+            return;
+        }
+        const d = BUILDINGS[b.type];
+        const isMax = b.level >= CONFIG.maxLevel;
+        const cost = this.upgradeCost(b);
+        const stars = '★'.repeat(b.level) + '☆'.repeat(CONFIG.maxLevel - b.level);
+        const fx = effectList(b.type, b.level).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+
+        let note = '';
+        if (b.type === 'house') {
+            const n = this.neighborScore(b);
+            note = n === 0
+                ? 'Vizinhança neutra. Parques ao redor deixam os moradores mais felizes.'
+                : `Vizinhança: <span class="${n > 0 ? 'up' : 'down'}">${signed(n)} de felicidade</span> (parques +3, indústrias −4).`;
+        } else if (!isMax) {
+            note = 'Melhorar aumenta todos os efeitos em 50%, incluindo a manutenção.';
+        }
+
+        card.hidden = false;
+        card.innerHTML = `
+            <div class="sel-head" style="--b-color:${d.color}">
+                <span class="sel-icon">${d.icon}</span>
+                <div>
+                    <h4>${d.name}</h4>
+                    <div class="sel-level">${stars} Nível ${b.level}</div>
+                </div>
+                <button class="icon-btn small" data-act="close" aria-label="Fechar">✕</button>
+            </div>
+            <dl class="fx">${fx}</dl>
+            ${note ? `<p class="sel-note">${note}</p>` : ''}
+            <div class="sel-actions">
+                <button class="btn btn-primary" data-act="upgrade" ${isMax || this.state.money < cost ? 'disabled' : ''}>
+                    ${isMax ? 'Nível máximo' : `⬆ Melhorar para nível ${b.level + 1} · ${money(cost)}`}
+                </button>
+                <button class="btn btn-danger ${this.ui.demolishArmed ? 'armed' : ''}" data-act="demolish">
+                    ${this.ui.demolishArmed ? 'Clique de novo para confirmar' : `Demolir · reembolso ${money(this.refundValue(b))}`}
+                </button>
+            </div>`;
+    }
+
+    renderEvents() {
+        const list = $('events-list');
+        const events = this.state.events;
+        $('events-count').textContent = events.length;
+        if (!events.length) {
+            list.innerHTML = '<p class="empty">Nenhum evento no momento. 🌤️</p>';
+            return;
+        }
+        list.innerHTML = events.map(e => {
+            const t = EVENT_BY_ID[e.templateId];
+            const pct = e.progress / t.count * 100;
+            return `<article class="event ${e.daysLeft <= 2 ? 'urgent' : ''}">
+                <header>
+                    <span class="event-title">${t.icon} ${t.title}</span>
+                    <span class="event-timer">${plural(e.daysLeft, 'dia', 'dias')}</span>
+                </header>
+                <p>${t.description}</p>
+                <div class="event-progress">
+                    <div class="meter"><div class="meter-fill warn" style="width:${pct}%"></div></div>
+                    <span>${e.progress}/${t.count}</span>
+                </div>
+                <div class="event-foot">
+                    <span class="event-reward">🎁 ${effectsText(t.reward)}</span>
+                    <button class="btn btn-ghost small" data-refuse="${e.uid}">Recusar</button>
+                </div>
+                <div class="event-penalty">Se falhar ou recusar: ${effectsText(t.penalty)}</div>
+            </article>`;
+        }).join('');
     }
 
     renderMissions() {
-        const container = document.getElementById('missions-list');
-        container.innerHTML = '';
-        
-        this.state.missions.forEach(mission => {
-            const missionElement = document.createElement('div');
-            missionElement.className = `mission ${mission.done ? 'completed' : ''}`;
-            
+        const done = new Set(this.state.missionsDone);
+        $('missions-count').textContent = `${done.size}/${MISSIONS.length}`;
+        const ordered = [...MISSIONS.filter(m => !done.has(m.id)), ...MISSIONS.filter(m => done.has(m.id))];
+        $('missions-list').innerHTML = ordered.map(m => {
+            const isDone = done.has(m.id);
             let progress = '';
-            if (!mission.done) {
-                if (mission.id === 3) {
-                    const parkCount = this.state.buildings.filter(b => b.type === 'park').length;
-                    progress = ` (${parkCount}/3)`;
-                } else if (mission.id === 5) {
-                    progress = ` (${Math.floor(this.state.population)}/500)`;
-                } else if (mission.id === 6) {
-                    const factoryCount = this.state.buildings.filter(b => b.type === 'factory').length;
-                    progress = ` (${factoryCount}/1)`;
-                } else if (mission.id === 7) {
-                    const employmentRate = this.state.population > 0 ? (this.state.jobsFilled / this.state.population) * 100 : 0;
-                    progress = ` (${employmentRate.toFixed(1)}%/50%)`;
-                }
+            if (!isDone) {
+                const [cur, target] = m.progress(this);
+                const unit = m.unit || '';
+                progress = `<div class="mission-progress">
+                    <div class="meter"><div class="meter-fill" style="width:${clamp(cur / target * 100, 0, 100)}%"></div></div>
+                    <span>${fmt(Math.min(cur, target))}${unit}/${fmt(target)}${unit}</span>
+                </div>`;
             }
-            
-            missionElement.innerHTML = `
-                ${mission.text}${progress}
-                <span class="mission-reward">$${mission.reward}</span>
-            `;
-            container.appendChild(missionElement);
-        });
-    }
-
-    updateCooldowns() {
-        // Removida a lógica de taxCooldown
-        
-        if (this.state.campaignCooldown > 0) {
-            this.state.campaignCooldown--;
-            if (this.state.campaignCooldown === 0) {
-                document.getElementById('campaign-cooldown').style.display = 'none';
-            } else {
-                document.getElementById('campaign-cooldown').textContent = `${this.state.campaignCooldown} dias`;
-            }
-        }
-        
-        // Calcular dias até a próxima coleta de impostos (a cada 7 dias)
-        const daysUntilNextTax = 7 - (this.state.day % 7);
-        document.getElementById('next-tax').textContent = 
-            daysUntilNextTax === 7 ? "Hoje!" : `${daysUntilNextTax} dias`;
-    }
-
-    updateActiveEvents() {
-        for (let i = this.state.activeEvents.length - 1; i >= 0; i--) {
-            const event = this.state.activeEvents[i];
-            event.daysLeft--;
-            
-            if (event.daysLeft <= 0) {
-                this.eventFailed(event);
-                this.state.activeEvents.splice(i, 1);
-            }
-        }
-        
-        this.renderActiveEvents();
-    }
-
-    tryGenerateEvent() {
-        if (this.state.eventsThisWeek >= this.config.maxEventsPerWeek) return;
-        
-        if (this.state.day > 3 && Math.random() < 0.15) {
-            if (this.state.day - this.state.lastEventDay > 2) {
-                this.generateRandomEvent();
-                this.state.eventsThisWeek++;
-                this.state.lastEventDay = this.state.day;
-            }
-        }
-        
-        if (this.state.day % 7 === 1) {
-            this.state.eventsThisWeek = 0;
-        }
-    }
-
-    generateRandomEvent() {
-        const template = this.eventTemplates[Math.floor(Math.random() * this.eventTemplates.length)];
-        
-        let startCount = 0;
-        if (template.requirement.type === 'recycle_park') {
-            const recycleCount = this.state.buildings.filter(b => b.type === 'recycle').length;
-            const parkCount = this.state.buildings.filter(b => b.type === 'park').length;
-            startCount = recycleCount + parkCount;
-        } else {
-            startCount = this.state.buildings.filter(b => b.type === template.requirement.type).length;
-        }
-        
-        const event = {
-            id: Date.now() + Math.random(),
-            title: template.title,
-            description: template.description,
-            requirement: { 
-                type: template.requirement.type, 
-                count: template.requirement.count, 
-                startCount: startCount 
-            },
-            daysToComplete: template.daysToComplete,
-            daysLeft: template.daysToComplete,
-            reward: { ...template.reward },
-            penalty: { ...template.penalty },
-            icon: template.icon,
-            completed: false,
-            countsBuildingsDuringEvent: template.countsBuildingsDuringEvent
-        };
-        
-        if (event.reward.migrants) {
-            event.reward.migrants = event.reward.migrants;
-        }
-        
-        this.state.activeEvents.push(event);
-        this.renderActiveEvents();
-        
-        this.notify(`<strong>${event.title}</strong><br>${event.description}<br>Tempo: ${event.daysLeft} dias`, false, 6000);
-    }
-
-    renderActiveEvents() {
-        const container = document.getElementById('active-events');
-        
-        if (this.state.activeEvents.length === 0) {
-            container.innerHTML = `
-                <div style="text-align: center; padding: 15px; color: #98FB98; font-size: 0.85em;">
-                    Nenhum evento ativo no momento
+            return `<div class="mission ${isDone ? 'done' : ''}">
+                <div class="mission-row">
+                    <span class="mission-text">${m.text}</span>
+                    <span class="mission-reward">${money(m.reward)}</span>
                 </div>
-            `;
-            return;
-        }
-        
-        container.innerHTML = '';
-        
-        this.state.activeEvents.forEach(event => {
-            const eventElement = document.createElement('div');
-            eventElement.className = 'event-card';
-            
-            let requirementMet = false;
-            let requirementText = '';
-            let currentCount = 0;
-            
-            if (event.requirement.type === 'recycle_park') {
-                const recycleCount = this.state.buildings.filter(b => b.type === 'recycle').length;
-                const parkCount = this.state.buildings.filter(b => b.type === 'park').length;
-                currentCount = recycleCount + parkCount;
-                
-                if (event.countsBuildingsDuringEvent) {
-                    currentCount = currentCount - event.requirement.startCount;
-                }
-                
-                requirementMet = currentCount >= event.requirement.count;
-                requirementText = `Construído: ${Math.max(0, currentCount)}/${event.requirement.count}`;
-            } else {
-                currentCount = this.state.buildings.filter(b => b.type === event.requirement.type).length;
-                
-                if (event.countsBuildingsDuringEvent) {
-                    currentCount = currentCount - event.requirement.startCount;
-                }
-                
-                requirementMet = currentCount >= event.requirement.count;
-                requirementText = `Construído: ${Math.max(0, currentCount)}/${event.requirement.count}`;
-            }
-            
-            const statusColor = requirementMet ? '#3CB371' : '#FF8C00';
-            const statusText = requirementMet ? '✔️ Pronto para concluir' : '⏳ Aguardando';
-            
-            eventElement.innerHTML = `
-                <div class="event-header">
-                    <div class="event-title">${event.icon} ${event.title}</div>
-                    <div class="event-timer">${event.daysLeft} dias</div>
-                </div>
-                <div class="event-description">${event.description}</div>
-                <div style="font-size: 0.75em; margin: 5px 0; color: ${statusColor}">
-                    ${statusText}<br>
-                    <small>${requirementText}</small>
-                </div>
-                <div class="event-actions">
-                    <button class="event-btn complete-event" data-event-id="${event.id}" ${!requirementMet ? 'disabled style="opacity: 0.5"' : ''}>
-                        Concluir (+$${event.reward.money || 0})
-                    </button>
-                    <button class="event-btn primary ignore-event" data-event-id="${event.id}">
-                        Ignorar (-$${Math.abs(event.penalty.money) || 0})
-                    </button>
-                </div>
-            `;
-            
-            container.appendChild(eventElement);
-        });
-        
-        // Adicionar event listeners aos botões dos eventos
-        document.querySelectorAll('.complete-event').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                const eventId = e.target.getAttribute('data-event-id');
-                this.completeEvent(eventId);
-            });
-        });
-        
-        document.querySelectorAll('.ignore-event').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                const eventId = e.target.getAttribute('data-event-id');
-                this.ignoreEvent(eventId);
-            });
-        });
+                ${progress}
+            </div>`;
+        }).join('');
     }
 
-    completeEvent(eventId) {
-        const eventIndex = this.state.activeEvents.findIndex(e => e.id == eventId);
-        if (eventIndex === -1) return;
-        
-        const event = this.state.activeEvents[eventIndex];
-        
-        Object.keys(event.reward).forEach(key => {
-            if (key === 'migrants') {
-                this.state.migrants += event.reward[key];
-                this.notify(`${event.reward[key]} imigrantes chegaram à cidade!`);
-            } else if (event.reward[key] !== 0) {
-                this.updateResource(key, event.reward[key]);
-            }
-        });
-        
-        this.state.activeEvents.splice(eventIndex, 1);
-        this.state.eventsCompleted++;
-        this.renderActiveEvents();
+    renderAlerts() {
+        const s = this.state;
+        const st = this.stats;
+        const g = CONFIG.graceDays;
+        const k = s.streaks;
+        const alerts = [];
+        const left = (grace, streak) => plural(grace - streak, 'dia', 'dias');
 
-        this.notify(`✅ Evento concluído: ${event.title}! Recompensa recebida.`);
-    }
+        if (this.ui.running) {
+            if (k.pollution > 0) alerts.push(['danger', `☠️ Poluição crítica! Colapso em ${left(g.pollution, k.pollution)}`]);
+            else if (s.pollution >= 70) alerts.push(['warn', '🌫️ Poluição alta: construa parques e reciclagem']);
 
-    ignoreEvent(eventId) {
-        const eventIndex = this.state.activeEvents.findIndex(e => e.id == eventId);
-        if (eventIndex === -1) return;
-        
-        const event = this.state.activeEvents[eventIndex];
-        
-        Object.keys(event.penalty).forEach(key => {
-            if (event.penalty[key] !== 0) {
-                this.updateResource(key, event.penalty[key]);
-            }
-        });
-        
-        this.state.activeEvents.splice(eventIndex, 1);
-        this.renderActiveEvents();
-        
-        this.notify(`❌ Evento ignorado: ${event.title}. Penalidade aplicada.`, true);
-    }
+            if (k.blackout > 0) alerts.push(['danger', `⚡ Apagões graves! Cidade para em ${left(g.blackout, k.blackout)}`]);
+            else if (!st.energyOk) alerts.push(['warn', `⚡ Energia insuficiente (falta ${fmt(st.energyShortage * 100)}%): construa uma usina solar`]);
 
-    eventFailed(event) {
-        Object.keys(event.penalty).forEach(key => {
-            if (event.penalty[key] !== 0) {
-                this.updateResource(key, event.penalty[key] * 1.5);
-            }
-        });
-        
-        this.notify(`⏰ Evento falhou: ${event.title}. Penalidade aumentada aplicada.`, true);
-    }
+            if (k.happiness > 0) alerts.push(['danger', `😡 Revolta em ${left(g.happiness, k.happiness)}!`]);
+            else if (s.happiness < 30) alerts.push(['warn', `😞 Moradores infelizes estão indo embora (${fmt(s.population)} restantes)`]);
 
-    checkEndGame() {
-        let gameOver = false;
-        let title = "";
-        let message = "";
-        let icon = "💀";
-
-        if (this.state.day >= this.config.maxDays) {
-            gameOver = true;
-            title = "Mandato Concluído!";
-            icon = "🏆";
-            
-            const pollutionScore = Math.max(0, 100 - this.state.pollution);
-            const happinessScore = this.state.happiness;
-            const populationScore = Math.min(100, (this.state.population / 10));
-            const recycleScore = this.state.recycling;
-            const employmentScore = this.state.population > 0 ? (this.state.jobsFilled / this.state.population) * 100 : 0;
-            // Bônus por eventos resolvidos (eventos pendentes não contam)
-            const eventsScore = Math.min(20, this.state.eventsCompleted * 2);
-            
-            this.state.score = Math.floor(
-                (pollutionScore * 0.2) + 
-                (happinessScore * 0.2) + 
-                (populationScore * 0.2) + 
-                (recycleScore * 0.15) +
-                (employmentScore * 0.15) +
-                eventsScore
-            );
-            
-            message = `Você completou ${this.config.maxDays} dias como prefeito!<br>
-                      Sua pontuação: <strong>${this.state.score}/100</strong><br><br>`;
-            
-            if (this.state.score >= 80) {
-                message += "🏆 <strong>Excelente trabalho!</strong> Sua cidade é um modelo de sustentabilidade!";
-            } else if (this.state.score >= 60) {
-                message += "👍 <strong>Bom trabalho!</strong> Sua cidade está no caminho certo.";
-            } else {
-                message += "⚠️ <strong>Há espaço para melhorar</strong> na gestão ambiental.";
-            }
-        } else if (this.state.pollution >= 95) {
-            gameOver = true;
-            title = "Colapso Ambiental";
-            message = "A poluição tornou a cidade inabitável. A população teve que evacuar.";
-        } else if (this.state.happiness <= 5) {
-            gameOver = true;
-            title = "Revolta Popular";
-            message = "A população se revoltou contra a má gestão da cidade.";
-        } else if (this.state.energy <= 5) {
-            gameOver = true;
-            title = "Apagão Total";
-            message = "A cidade ficou sem energia e entrou em colapso.";
-        } else if (this.state.money <= 0 && this.state.population < 100) {
-            gameOver = true;
-            title = "Falência";
-            message = "A cidade faliu e não pode mais se sustentar.";
+            if (s.money < 0) alerts.push(['danger', `💸 Orçamento negativo! Falência em ${left(g.debt, k.debt)}`]);
+            else if (st.balance < 0) alerts.push(['warn', `📉 A cidade gasta mais do que arrecada (${money(st.balance)}/dia)`]);
         }
 
-        if (gameOver) {
-            this.endGame(title, message, icon);
-        }
+        $('alerts').innerHTML = alerts.map(([type, text]) => `<div class="alert-chip ${type}">${text}</div>`).join('');
     }
 
-    endGame(title, message, icon = "💀") {
-        this.state.gameOver = true;
-        this.state.running = false;
-        clearInterval(this.timer);
-        
-        document.getElementById('end-icon').textContent = icon;
-        document.getElementById('end-title').textContent = title;
-        document.getElementById('end-msg').innerHTML = message;
-        
-        const statsContent = document.getElementById('stats-content');
-        statsContent.innerHTML = `
-            <div>💰 Orçamento Final: <strong>$${Math.floor(this.state.money)}</strong></div>
-            <div>👥 População Final: <strong>${Math.floor(this.state.population).toLocaleString()}</strong></div>
-            <div>😊 Felicidade Final: <strong>${Math.floor(this.state.happiness)}%</strong></div>
-            <div>🌫️ Poluição Final: <strong>${Math.floor(this.state.pollution)}%</strong></div>
-            <div>⚡ Energia Final: <strong>${Math.floor(this.state.energy)}%</strong></div>
-            <div>♻️ Reciclagem Final: <strong>${Math.floor(this.state.recycling)}%</strong></div>
-            <div>💼 Empregos Preenchidos: <strong>${this.state.jobsFilled}/${this.state.jobsAvailable}</strong></div>
-            <div>🏢 Total de Construções: <strong>${this.state.buildings.length}</strong></div>
-            <div>🏠 Casas Construídas: <strong>${this.state.buildings.filter(b => b.type === 'house').length}</strong></div>
-            <div>🏭 Indústrias Construídas: <strong>${this.state.buildings.filter(b => b.type === 'factory').length}</strong></div>
-            <div>📅 Dias Sobrevividos: <strong>${this.state.day}</strong></div>
-            <div>📢 Eventos Resolvidos: <strong>${this.state.eventsCompleted}</strong></div>
-            <div>🎯 Missões Concluídas: <strong>${this.state.missions.filter(m => m.done).length}/${this.state.missions.length}</strong></div>
-        `;
-        
-        document.getElementById('end-screen').classList.remove('hidden');
-    }
+    /* ===== Efeitos visuais ===== */
 
-    updateUI() {
-        document.getElementById('ui-day').textContent = this.state.day;
-        document.getElementById('ui-week').textContent = this.state.week;
-        document.getElementById('ui-pop').textContent = Math.floor(this.state.population).toLocaleString();
-        document.getElementById('ui-money').textContent = `$${Math.floor(this.state.money)}`;
-        document.getElementById('ui-energy').textContent = `${Math.floor(this.state.energy)}%`;
-        document.getElementById('ui-happy').textContent = `${Math.floor(this.state.happiness)}%`;
-        document.getElementById('ui-pollute').textContent = `${Math.floor(this.state.pollution)}%`;
-        document.getElementById('ui-migrants').textContent = this.state.migrants;
-        
-        const employmentRate = this.state.population > 0 ? (this.state.jobsFilled / this.state.population) * 100 : 0;
-        const housingRate = this.state.housingCapacity > 0 ? (this.state.population / this.state.housingCapacity) * 100 : 0;
-        
-        document.getElementById('ui-jobs').textContent = `${this.state.jobsFilled}/${this.state.jobsAvailable}`;
-        document.getElementById('ui-housing').textContent = `${this.state.population}/${this.state.housingCapacity}`;
-        
-        document.getElementById('week-number').textContent = this.state.week;
-        
-        document.getElementById('events-this-week').textContent = 
-            `${this.state.eventsThisWeek}/${this.config.maxEventsPerWeek}`;
-        
-        document.getElementById('bar-money').style.width = `${Math.min(100, this.state.money / 20000 * 100)}%`;
-        document.getElementById('bar-energy').style.width = `${Math.min(100, this.state.energy)}%`;
-        document.getElementById('bar-happy').style.width = `${this.state.happiness}%`;
-        document.getElementById('bar-pollute').style.width = `${this.state.pollution}%`;
-        document.getElementById('bar-jobs').style.width = `${Math.min(100, employmentRate)}%`;
-        document.getElementById('bar-housing').style.width = `${Math.min(100, housingRate)}%`;
-        
-        this.updateBarColor('bar-pollute', this.state.pollution, [30, 70]);
-        this.updateBarColor('bar-energy', this.state.energy, [30, 70]);
-        this.updateBarColor('bar-happy', this.state.happiness, [40, 70]);
-        this.updateBarColor('bar-jobs', employmentRate, [40, 80]);
-        this.updateBarColor('bar-housing', housingRate, [60, 90]);
-        
-        this.updateButtonStates();
-    }
-
-    updateBarColor(barId, value, thresholds) {
-        const bar = document.getElementById(barId);
-        if (!bar) return;
-        
-        if (value < thresholds[0]) {
-            bar.style.background = '#2ecc71';
-        } else if (value < thresholds[1]) {
-            bar.style.background = '#f39c12';
-        } else {
-            bar.style.background = '#e74c3c';
-        }
-    }
-
-    updateButtonStates() {
-        const buttons = ['house', 'factory', 'solar', 'park', 'recycle'];
-        buttons.forEach(type => {
-            const btn = document.getElementById(`btn-${type}`);
-            const cost = this.config.costs[type];
-            btn.disabled = this.state.money < cost;
-        });
-
-        const campaignBtn = document.getElementById('btn-campaign');
-        campaignBtn.disabled = this.state.campaignCooldown > 0 || this.state.money < this.config.costs.campaign;
-        
-        // Removido o botão de impostos
-    }
-
-    notify(message, isError = false, duration = 4000) {
-        const notification = document.createElement('div');
-        notification.className = 'notification';
-        
-        if (isError) {
-            notification.style.borderColor = '#e74c3c';
-            notification.style.color = '#FF6B6B';
-        }
-        
-        notification.innerHTML = message;
-        document.querySelector('.game-main-container').appendChild(notification);
-        
+    toast(message, type = 'info', duration = 3800) {
+        const box = $('toasts');
+        const el = document.createElement('div');
+        el.className = `toast ${type}`;
+        el.innerHTML = message;
+        box.appendChild(el);
+        while (box.children.length > 4) box.firstElementChild.remove();
         setTimeout(() => {
-            notification.style.opacity = '0';
-            notification.style.transform = 'translateX(-50%) translateY(-20px)';
-            setTimeout(() => notification.remove(), 500);
+            el.classList.add('out');
+            setTimeout(() => el.remove(), 300);
         }, duration);
     }
 
-    spawnFloater(text, x, y, color = '#FFFFFF') {
-        const floater = document.createElement('div');
-        floater.className = 'floater';
-        floater.textContent = text;
-        floater.style.left = `${x}px`;
-        floater.style.top = `${y}px`;
-        floater.style.color = color;
-        
-        document.getElementById('game-grid').appendChild(floater);
-        setTimeout(() => floater.remove(), 1500);
+    floater(col, row, text, kind) {
+        const cell = this.cells[row * CONFIG.cols + col];
+        if (!cell) return;
+        const f = document.createElement('div');
+        f.className = `floater ${kind}`;
+        f.textContent = text;
+        cell.appendChild(f);
+        setTimeout(() => f.remove(), 1100);
     }
 
-    spawnParticles(count, color) {
-        for (let i = 0; i < count; i++) {
-            setTimeout(() => {
-                const particle = document.createElement('div');
-                particle.className = 'particle';
-                particle.style.background = color;
-                particle.style.left = `${Math.random() * 800}px`;
-                particle.style.top = `${Math.random() * 600}px`;
-                
-                document.getElementById('game-grid').appendChild(particle);
-                
-                particle.style.transition = 'all 1s';
-                setTimeout(() => {
-                    particle.style.transform = `translate(${Math.random() * 100 - 50}px, ${Math.random() * 100 - 50}px)`;
-                    particle.style.opacity = '0';
-                }, 10);
-                
-                setTimeout(() => particle.remove(), 1100);
-            }, i * 30);
-        }
-    }
-
-    shakeElement(elementId) {
-        const element = document.getElementById(elementId);
-        if (element) {
-            element.parentElement.classList.add('shake');
-            setTimeout(() => element.parentElement.classList.remove('shake'), 500);
-        }
+    shake(id) {
+        const el = $(id);
+        el.classList.remove('shake');
+        void el.offsetWidth; // reinicia a animação
+        el.classList.add('shake');
     }
 }
 
-// Criar instância do jogo quando a página carregar
 let game;
-
-document.addEventListener('DOMContentLoaded', function() {
+document.addEventListener('DOMContentLoaded', () => {
     game = new Game();
-    
-    function addBackgroundParticles() {
-        const container = document.querySelector('.game-main-container');
-        for (let i = 0; i < 20; i++) {
-            const particle = document.createElement('div');
-            particle.className = 'particle';
-            particle.style.background = i % 3 === 0 ? '#3CB371' : i % 3 === 1 ? '#98FB98' : '#2E8B57';
-            particle.style.width = `${Math.random() * 8 + 4}px`;
-            particle.style.height = particle.style.width;
-            particle.style.left = `${Math.random() * 100}%`;
-            particle.style.top = `${Math.random() * 100}%`;
-            particle.style.opacity = Math.random() * 0.3 + 0.1;
-            container.appendChild(particle);
-            
-            animateParticle(particle);
-        }
-    }
-    
-    function animateParticle(particle) {
-        let x = parseFloat(particle.style.left);
-        let y = parseFloat(particle.style.top);
-        let dx = (Math.random() - 0.5) * 0.2;
-        let dy = (Math.random() - 0.5) * 0.2;
-        
-        function move() {
-            x += dx;
-            y += dy;
-            
-            if (x <= 0 || x >= 100) dx = -dx;
-            if (y <= 0 || y >= 100) dy = -dy;
-            
-            particle.style.left = `${x}%`;
-            particle.style.top = `${y}%`;
-            
-            requestAnimationFrame(move);
-        }
-        
-        move();
-    }
-    
-    addBackgroundParticles();
 });
