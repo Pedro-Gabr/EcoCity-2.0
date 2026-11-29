@@ -18,8 +18,15 @@ const CONFIG = {
     speeds: { 1: 2500, 2: 1250, 3: 600 },   // ms por dia
     maxLevel: 3,
     startPopulation: 100,
-    startHappiness: 62,
+    startTrust: 40,
+    startDiscontent: 28,
     startPollution: 8,
+    trustRate: 0.08,                        // confiança muda devagar (guarda a memória das promessas)
+    discontentRate: 0.2,                    // insatisfação reage rápido aos problemas
+    decreeCooldown: 6,                      // dias entre um decreto e outro
+    promiseCooldown: 4,
+    promise: { make: 4, kept: { trust: 12, discontent: -6 }, broken: { trust: -14, discontent: 6 } },
+    flood: { rumor: 30, forecast: 50, warning: 70, day: 85, risk: [0, 0.2, 0.45, 0.8] },
     workforceRatio: 0.6,                    // fração dos moradores que trabalha
     incomePerResident: 0.9,                 // $/dia por morador
     incomePerWorker: 1.8,                   // $/dia extra por trabalhador empregado
@@ -37,9 +44,9 @@ const CONFIG = {
     loan: { amount: 5000, payment: 200, days: 30 },
     campaign: { cost: 1000, cooldown: 8, duration: 5, awareness: 5, maxAwareness: 25 },
     taxes: {
-        low:    { mult: 0.7, happiness: 8,   hint: 'Arrecadação −30%, mas os moradores ficam mais felizes (+8).' },
-        normal: { mult: 1.0, happiness: 0,   hint: 'Arrecadação padrão, sem efeito na felicidade.' },
-        high:   { mult: 1.4, happiness: -12, hint: 'Arrecadação +40%, mas a felicidade cai (−12).' }
+        low:    { mult: 0.7, happiness: 8,   hint: 'Arrecadação −30%, mas a confiança na prefeitura sobe (+8).' },
+        normal: { mult: 1.0, happiness: 0,   hint: 'Arrecadação padrão, sem efeito no humor da cidade.' },
+        high:   { mult: 1.4, happiness: -12, hint: 'Arrecadação +40%, mas a insatisfação sobe (+12).' }
     },
     difficulties: {
         easy:   { name: 'Fácil',   money: 15000, eventRate: 0.7,  upkeep: 0.85, income: 1.1,  score: 0.9 },
@@ -47,9 +54,9 @@ const CONFIG = {
         hard:   { name: 'Difícil', money: 7000,  eventRate: 1.35, upkeep: 1.15, income: 0.85, score: 1.1 }
     },
     // Limites que levam à derrota se mantidos por "graceDays" dias seguidos
-    limits: { pollution: 90, happiness: 10 },
-    graceDays: { pollution: 3, happiness: 3, blackout: 5, debt: 7 },
-    saveKey: 'ecocity2-save-v2',
+    limits: { pollution: 90, discontent: 85, trust: 10 },
+    graceDays: { pollution: 3, discontent: 3, trust: 3, blackout: 5, debt: 7 },
+    saveKey: 'ecocity2-save-v3',
     bestKey: 'ecocity2-best-v2',
     prefsKey: 'ecocity2-prefs'
 };
@@ -111,10 +118,16 @@ const BUILDINGS = {
         name: 'Hospital', icons: ['🏥'], color: '#ef6f7a',
         cost: 5000, upkeep: 30, jobs: 25, energy: 3, minPop: 300,
         desc: 'Valoriza as casas ao redor e protege contra surtos de doença.'
+    },
+    dike: {
+        name: 'Dique', icons: ['🧱'], color: '#b8926a',
+        cost: 1500, upkeep: 4, protect: 3, needsWater: true, flag: 'floodKnown',
+        desc: 'Protege da enchente as quadras num raio de 3. Precisa ficar na margem.'
     }
 };
 
-const BUILD_ORDER = ['house', 'shop', 'factory', 'coal', 'solar', 'wind', 'park', 'recycle', 'school', 'hospital'];
+const BUILD_ORDER = ['house', 'shop', 'factory', 'coal', 'solar', 'wind', 'park', 'recycle', 'school', 'hospital', 'dike'];
+const BUILD_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-'];
 
 // Como cada construção afeta as casas por perto. Serviços ganham +1 de alcance por nível.
 const NEIGHBOR = {
@@ -136,8 +149,58 @@ const TECHS = [
     { id: 'creative',       icon: '🎨', name: 'Economia criativa',          cost: 10, desc: 'Comércio lucra 50% mais.' },
     { id: 'filters',        icon: '🧪', name: 'Filtros industriais',        cost: 12, desc: 'Indústrias e termelétricas poluem 40% menos.' },
     { id: 'smartGrid',      icon: '🔌', name: 'Rede inteligente',           cost: 12, desc: 'Consumo de energia da cidade −15%.' },
-    { id: 'greenRoofs',     icon: '🌿', name: 'Telhados verdes',            cost: 14, desc: '+4 de felicidade e −3 de poluição.' }
+    { id: 'drainage',       icon: '🌧️', name: 'Drenagem urbana',            cost: 10, desc: 'Danos da enchente caem pela metade.' },
+    { id: 'greenRoofs',     icon: '🌿', name: 'Telhados verdes',            cost: 14, desc: '+4 de confiança e −3 de poluição.' }
 ];
+
+// Decretos: não dá para voltar atrás. Cada par é uma escolha entre progresso e preservação.
+const DECREE_PAIRS = { trabalho: 'Trabalho', licencas: 'Licenças', transito: 'Trânsito', radical: 'Medida extrema' };
+const DECREES = [
+    { id: 'longShifts', pair: 'trabalho', path: 'progress', icon: '⏱️', name: 'Jornada estendida',
+      gain: 'Indústria e comércio lucram 30% mais.', cost: '+4 de insatisfação permanente.', impulse: { happiness: -4 } },
+    { id: 'cooperatives', pair: 'trabalho', path: 'preservation', icon: '🤲', name: 'Cooperativas de trabalho',
+      gain: 'O desemprego irrita pela metade e a confiança sobe 3.', cost: 'Indústria produz 10% menos.', impulse: { happiness: 4 } },
+    { id: 'fastLicense', pair: 'licencas', path: 'progress', icon: '📝', name: 'Licenciamento expresso',
+      gain: 'Construções custam 20% menos e desmatar não tem custo extra.', cost: '+2 de poluição permanente.' },
+    { id: 'riparian', pair: 'licencas', path: 'preservation', icon: '🌿', name: 'Mata ciliar protegida',
+      gain: 'Matas absorvem 50% mais poluição e a enchente causa menos danos.', cost: 'Proibido construir na margem da água, exceto diques.', impulse: { happiness: 3 } },
+    { id: 'cars', pair: 'transito', path: 'progress', icon: '🚗', name: 'Incentivo ao carro',
+      gain: 'Comércio lucra 25% mais e a confiança sobe 3.', cost: 'O trânsito polui 50% mais.' },
+    { id: 'rodizio', pair: 'transito', path: 'preservation', icon: '🚦', name: 'Rodízio de veículos',
+      gain: 'O trânsito polui 40% menos.', cost: 'Comércio lucra 10% menos e +4 de insatisfação.' },
+    { id: 'austerity', pair: 'radical', path: 'progress', requires: 2, icon: '✂️', name: 'Corte de serviços',
+      gain: 'A manutenção de tudo cai 25%.', cost: '+5 de insatisfação permanente.', impulse: { happiness: -6 } },
+    { id: 'greenTax', pair: 'radical', path: 'preservation', requires: 2, icon: '💚', name: 'Imposto verde',
+      gain: 'Cada indústria e termelétrica paga $30/dia e polui 20% menos.', cost: 'Indústria produz 15% menos.', impulse: { happiness: 5 } }
+];
+const DECREE_BY_ID = Object.fromEntries(DECREES.map(d => [d.id, d]));
+const PATHS = { progress: '⚙️ Progresso', preservation: '🌿 Preservação' };
+
+// Promessas: o prefeito escolhe uma meta e um prazo. Cumprir dá confiança; quebrar custa caro.
+const PROMISES = [
+    { id: 'pollution', icon: '💨', days: 10,
+      make: g => ({ target: Math.max(15, Math.floor(g.state.pollution) - 10) }),
+      text: p => `Poluição abaixo de ${p.target}%`,
+      done: (g, p) => g.state.pollution < p.target,
+      valid: g => g.state.pollution > 22 },
+    { id: 'housing', icon: '🏠', days: 8, text: () => 'Zerar a fila por moradia',
+      done: g => g.state.migrants <= 5, valid: g => g.state.migrants > 25 },
+    { id: 'jobs', icon: '💼', days: 8, text: () => 'Desemprego abaixo de 5%',
+      done: g => g.stats.unemploymentRate < 0.05, valid: g => g.stats.unemploymentRate > 0.12 },
+    { id: 'parks', icon: '🌳', days: 12, text: () => 'Parque perto de 90% das casas',
+      done: g => g.stats.coverage.park >= 0.9, valid: g => g.stats.coverage.park < 0.75 },
+    { id: 'schools', icon: '🏫', days: 12, text: () => 'Escola perto de 70% das casas',
+      done: g => g.stats.coverage.school >= 0.7, valid: g => g.stats.coverage.school < 0.5 && g.state.population >= 200 },
+    { id: 'clean', icon: '☀️', days: 12, text: () => 'Toda a energia vinda de fontes limpas',
+      done: g => g.count('coal') === 0 && g.stats.cleanEnergy >= g.stats.energyCons,
+      valid: g => g.count('coal') > 0 || g.stats.cleanEnergy < g.stats.energyCons },
+    { id: 'recycle', icon: '♻️', days: 10, text: () => 'Reciclar 50% do lixo',
+      done: g => g.stats.recyclingRate >= 50, valid: g => g.stats.recyclingRate < 35 && g.state.population >= 250 },
+    { id: 'flood', icon: '🧱', days: 14, text: () => 'Proteger 80% das casas na beira da água',
+      done: g => g.floodProtection() >= 0.8,
+      valid: g => g.state.flags.floodKnown && g.state.day < CONFIG.flood.day - 3 && g.floodProtection() < 0.6 }
+];
+const PROMISE_BY_ID = Object.fromEntries(PROMISES.map(p => [p.id, p]));
 const TECH_BY_ID = Object.fromEntries(TECHS.map(t => [t.id, t]));
 
 // Efeitos temporários (duram alguns dias)
@@ -223,7 +286,7 @@ const DECISIONS = [
         text: 'Produtores querem fazer um grande festival na cidade, mas pedem apoio da prefeitura.',
         when: g => g.state.population >= 200,
         choices: [
-            { label: 'Patrocinar', fx: { money: -1500 }, mod: ['festival', 5], note: '+12 😊 por 5 dias',
+            { label: 'Patrocinar', fx: { money: -1500 }, mod: ['festival', 5], note: '+12 de confiança por 5 dias',
               news: 'Festival lota as ruas e anima a cidade' },
             { label: 'Não apoiar', fx: { happiness: -3 } }
         ]
@@ -244,7 +307,7 @@ const DECISIONS = [
         always: ['heatwave', 5],
         choices: [
             { label: 'Comprar energia de fora', fx: { money: -1500 }, mod: ['importPower', 5], note: '+40 MW por 5 dias' },
-            { label: 'Pedir racionamento', mod: ['rationing', 5], note: '−6 😊 e consumo −20% por 5 dias' }
+            { label: 'Pedir racionamento', mod: ['rationing', 5], note: '+6 de insatisfação e consumo −20% por 5 dias' }
         ]
     },
     {
@@ -273,8 +336,12 @@ const DECISIONS = [
         when: g => g.state.population >= 300 && g.count('hospital') === 0,
         choices: [
             { label: 'Vacinação em massa', fx: { money: -2000 }, news: 'Vacinação em massa contém surto de gripe' },
-            { label: 'Esperar passar', mod: ['flu', 6], note: '−8 😊 por 6 dias e 5% dos moradores vão embora',
-              run: g => { g.state.population = Math.floor(g.state.population * 0.95); },
+            { label: 'Esperar passar', mod: ['flu', 6], note: '+8 de insatisfação por 6 dias e 5% dos moradores vão embora',
+              run: g => {
+                  const leaving = Math.ceil(g.state.population * 0.05);
+                  g.state.population -= leaving;
+                  g.state.chronicle.left += leaving;
+              },
               news: 'Surto de gripe se espalha e famílias deixam a cidade' }
         ]
     },
@@ -318,6 +385,10 @@ const MISSIONS = [
       progress: g => [g.count('school'), 1] },
     { id: 'tech', text: 'Pesquise uma tecnologia', reward: 2000,
       progress: g => [g.state.techs.length, 1] },
+    { id: 'decree', text: 'Assine um decreto', reward: 1500,
+      progress: g => [g.state.decrees.length, 1] },
+    { id: 'promise', text: 'Cumpra uma promessa', reward: 2500,
+      progress: g => [g.state.chronicle.promisesKept, 1] },
     { id: 'pop400', text: 'Alcance 400 habitantes', reward: 3500,
       progress: g => [g.state.population, 400] },
     { id: 'parks', text: 'Cubra 70% das moradias com parques', reward: 3000, unit: '%',
@@ -334,8 +405,8 @@ const MISSIONS = [
       progress: g => [g.state.population >= 600 ? Math.floor(g.stats.recyclingRate) : 0, 60] },
     { id: 'techs4', text: 'Domine 4 tecnologias', reward: 4000,
       progress: g => [g.state.techs.length, 4] },
-    { id: 'happy75', text: 'Alcance 75% de felicidade com 800+ habitantes', reward: 6000, unit: '%',
-      progress: g => [g.state.population >= 800 ? Math.floor(g.state.happiness) : 0, 75] },
+    { id: 'trust70', text: 'Alcance 70% de confiança com 800+ habitantes', reward: 6000, unit: '%',
+      progress: g => [g.state.population >= 800 ? Math.floor(g.state.trust) : 0, 70] },
     { id: 'green1200', text: 'Chegue a 1.200 habitantes com poluição abaixo de 30%', reward: 10000,
       progress: g => [g.state.pollution < 30 ? g.state.population : 0, 1200] }
 ];
@@ -343,7 +414,8 @@ const MISSIONS = [
 const ENDINGS = {
     victory:   { icon: '🏆', title: 'Mandato concluído!', msg: 'Você governou EcoCity pelos 100 dias do mandato.' },
     pollution: { icon: '☠️', title: 'Colapso ambiental', msg: 'A poluição ficou em nível crítico por dias seguidos e a cidade precisou ser evacuada.' },
-    happiness: { icon: '😡', title: 'Revolta popular', msg: 'Os moradores, revoltados com a gestão, tiraram você do cargo.' },
+    discontent: { icon: '😡', title: 'Revolta popular', msg: 'A insatisfação explodiu em protestos e os moradores tiraram você do cargo.' },
+    trust:     { icon: '🗳️', title: 'Moção de desconfiança', msg: 'Ninguém mais acreditava na prefeitura e a Câmara aprovou sua saída.' },
     blackout:  { icon: '🔌', title: 'Apagão total', msg: 'A cidade passou dias sem energia suficiente e parou de funcionar.' },
     debt:      { icon: '💸', title: 'Falência', msg: 'A prefeitura ficou no vermelho por tempo demais e perdeu o crédito.' },
     exodus:    { icon: '🏚️', title: 'Cidade fantasma', msg: 'Quase todos os moradores foram embora. Não sobrou cidade para governar.' }
@@ -352,7 +424,7 @@ const ENDINGS = {
 const CHARTS = {
     population: { label: 'População', color: '#5aa9e6', get: h => h.pop, fmt: v => fmt(v) },
     money:      { label: 'Caixa', color: '#ffd36b', get: h => h.money, fmt: v => money(v) },
-    happiness:  { label: 'Felicidade', color: '#3ccf7e', get: h => h.hap, fmt: v => `${fmt(v)}%`, min: 0, max: 100 },
+    trust:      { label: 'Confiança', color: '#3ccf7e', get: h => h.tru ?? h.hap, fmt: v => `${fmt(v)}%`, min: 0, max: 100 },
     pollution:  { label: 'Poluição', color: '#ef5b5b', get: h => h.pol, fmt: v => `${fmt(v)}%`, min: 0, max: 100 }
 };
 
@@ -360,7 +432,8 @@ const VIEWS = {
     normal:    { icon: '🗺️', name: 'Normal', legend: '' },
     happy:     { icon: '😊', name: 'Bairros', legend: 'Quanto cada casa (ou terreno vazio) valoriza os moradores. Verde é bom, vermelho é ruim.' },
     pollution: { icon: '💨', name: 'Poluição', legend: 'Poluição local. Evite casas nas áreas vermelhas.' },
-    services:  { icon: '🏥', name: 'Serviços', legend: 'Quantos serviços (parque, escola, hospital, comércio) atendem cada quadra.' }
+    services:  { icon: '🏥', name: 'Serviços', legend: 'Quantos serviços (parque, escola, hospital, comércio) atendem cada quadra.' },
+    flood:     { icon: '🌊', name: 'Enchente', legend: 'Risco de alagamento: vermelho é alto, laranja é médio, amarelo é baixo e azul está protegido por dique ou mata ciliar.' }
 };
 
 /* ---------- 2. Utilitários ---------- */
@@ -463,7 +536,9 @@ function generateTerrain(seed) {
 function effectsText(fx) {
     const parts = [];
     if (fx.money) parts.push(fx.money > 0 ? `+${money(fx.money)}` : money(fx.money));
-    if (fx.happiness) parts.push(`${signed(fx.happiness)} 😊`);
+    // Ganho de humor vira confiança; perda vira insatisfação
+    if (fx.happiness > 0) parts.push(`+${fmt(fx.happiness)} 🤝`);
+    if (fx.happiness < 0) parts.push(`+${fmt(-fx.happiness)} 😠`);
     if (fx.pollution) parts.push(`${signed(fx.pollution)} 💨`);
     if (fx.migrants) parts.push(`+${fmt(fx.migrants)} 👥`);
     if (fx.research) parts.push(`+${fmt(fx.research)} 🔬`);
@@ -507,7 +582,7 @@ class Game {
     static initialState(difficulty = 'normal', seed = Math.floor(Math.random() * 1e9)) {
         const diff = CONFIG.difficulties[difficulty] || CONFIG.difficulties.normal;
         return {
-            version: 2,
+            version: 3,
             difficulty,
             seed,
             terrain: generateTerrain(seed),
@@ -515,8 +590,17 @@ class Game {
             day: 1,
             money: diff.money,
             population: CONFIG.startPopulation,
-            happiness: CONFIG.startHappiness,
+            trust: CONFIG.startTrust,
+            discontent: CONFIG.startDiscontent,
+            happiness: clamp(50 + CONFIG.startTrust - CONFIG.startDiscontent, 0, 100),
             pollution: CONFIG.startPollution,
+            decrees: [],
+            decreeCooldown: 0,
+            promise: null,
+            promiseCooldown: 0,
+            flood: null,
+            floodedUntil: 0,
+            chronicle: { forestCut: 0, left: 0, promisesKept: 0, promisesBroken: 0, peakPop: CONFIG.startPopulation, choices: [] },
             migrants: 0,
             buildings: [],
             nextId: 1,
@@ -537,7 +621,7 @@ class Game {
             eventsResolved: 0,
             eventsFailed: 0,
             missionsDone: [],
-            streaks: { pollution: 0, happiness: 0, blackout: 0, debt: 0 },
+            streaks: { pollution: 0, discontent: 0, trust: 0, blackout: 0, debt: 0 },
             history: [],
             news: [],
             lastBalance: 0
@@ -578,7 +662,8 @@ class Game {
         });
         $('start-screen').classList.add('hidden');
         $('end-screen').classList.add('hidden');
-        $('decision').classList.add('hidden');
+        ['decision', 'decrees', 'promises'].forEach(id => $(id).classList.add('hidden'));
+        this.ui.modal = null;
         $('toasts').innerHTML = '';
         this.cells.forEach(c => { delete c.dataset.key; });
         this.fitMap();
@@ -593,6 +678,7 @@ class Game {
             this.showDecision();
             return;
         }
+        if (speed > 0 && this.ui.modal) return;
         clearInterval(this.ui.timer);
         this.ui.timer = null;
         this.ui.speed = speed;
@@ -630,16 +716,22 @@ class Game {
         this.updatePopulation(st);
         st = this.stats = this.computeStats();
 
-        // 3. Felicidade e poluição caminham em direção às suas metas
-        s.happiness = clamp(s.happiness + (st.happinessTarget - s.happiness) * 0.25, 0, 100);
+        // 3. Confiança, insatisfação e poluição caminham em direção às suas metas
+        s.trust = clamp(s.trust + (st.trustTarget - s.trust) * CONFIG.trustRate, 0, 100);
+        s.discontent = clamp(s.discontent + (st.discontentTarget - s.discontent) * CONFIG.discontentRate, 0, 100);
+        this.syncHappiness();
         s.pollution = clamp(s.pollution + (st.pollutionTarget - s.pollution) * 0.15, 0, 100);
+        s.chronicle.peakPop = Math.max(s.chronicle.peakPop, s.population);
 
-        // 4. Efeitos temporários
+        // 4. Efeitos temporários e prazos
         for (const m of s.modifiers) m.days--;
         const expired = s.modifiers.filter(m => m.days <= 0);
         s.modifiers = s.modifiers.filter(m => m.days > 0);
         expired.forEach(m => this.toast(`${MODIFIERS[m.id].icon} ${MODIFIERS[m.id].name} terminou.`, 'info', 2500));
         if (s.campaignCooldown > 0) s.campaignCooldown--;
+        if (s.decreeCooldown > 0) s.decreeCooldown--;
+        if (s.promiseCooldown > 0) s.promiseCooldown--;
+        this.updatePromise();
 
         // 5. Estação do ano
         const season = this.season();
@@ -653,12 +745,270 @@ class Game {
         this.maybeSpawnEvent();
         if (s.day % 7 === 0) this.weeklyNews();
 
+        // 7. A grande enchente: rumor, previsão, alerta e o dia da cheia
+        const reported = this.updateFlood();
+
         this.stats = this.computeStats();
         this.recordHistory();
         if (this.checkGameOver()) return;
 
-        this.maybeSpawnDecision();
+        if (!reported) this.maybeSpawnDecision();
         this.refresh();
+    }
+
+    // Bem-estar geral (usado para atrair moradores e na nota): confiança menos insatisfação
+    syncHappiness() {
+        const s = this.state;
+        s.happiness = clamp(50 + s.trust - s.discontent, 0, 100);
+    }
+
+    /* ===== Enchente ===== */
+
+    updateFlood() {
+        const s = this.state;
+        const f = CONFIG.flood;
+        if (s.day === f.rumor) {
+            this.news('🌧️ Meteorologistas preveem chuvas muito acima da média para o fim do mandato');
+            this.toast('🌧️ <strong>Rumores de chuva forte</strong> no fim do mandato. Veja o risco no mapa de calor 🌊.', 'info', 6000);
+        }
+        if (s.day === f.forecast) {
+            s.flags.floodKnown = true;
+            this.news(`🌊 Defesa Civil confirma: enchente histórica deve atingir a cidade no dia ${f.day}`);
+            this.showReport('🌊', 'Enchente prevista',
+                `A Defesa Civil confirmou: uma enchente histórica deve atingir a cidade no dia ${f.day}. ` +
+                'Construções na beira da água correm risco. Diques foram liberados; mata ciliar e a pesquisa de drenagem também ajudam. ' +
+                'Use o mapa de calor 🌊 para ver as áreas em perigo.');
+            return true;
+        }
+        if (s.day === f.warning) {
+            this.news(`⚠️ Faltam ${f.day - f.warning} dias para a enchente; moradores da beira do rio estão apreensivos`);
+            this.toast(`⚠️ <strong>Enchente em ${f.day - f.warning} dias!</strong> ${fmt(this.floodProtection() * 100)}% das casas em risco estão protegidas.`, 'danger', 7000);
+        }
+        if (s.day === f.day) {
+            this.runFlood();
+            return true;
+        }
+        return false;
+    }
+
+    // 0 = sem risco, 1 = baixo (3 quadras da água), 2 = médio (2 quadras), 3 = alto (colado na água)
+    floodRisk(pos) {
+        if (this.terrainAt(pos.col, pos.row) === 'w') return 0;
+        let near = 4;
+        for (let dr = -3; dr <= 3; dr++) {
+            for (let dc = -3; dc <= 3; dc++) {
+                if (this.terrainAt(pos.col + dc, pos.row + dr) === 'w') near = Math.min(near, Math.max(Math.abs(dc), Math.abs(dr)));
+            }
+        }
+        return near <= 3 ? 4 - near : 0;
+    }
+
+    // Protegido por dique próximo ou por mata ciliar (mata na margem) a até 2 quadras
+    isFloodProtected(pos) {
+        const dike = this.state.buildings.some(b => b.type === 'dike' && dist(b, pos) <= BUILDINGS.dike.protect);
+        if (dike) return true;
+        for (let dr = -2; dr <= 2; dr++) {
+            for (let dc = -2; dc <= 2; dc++) {
+                const c = pos.col + dc;
+                const r = pos.row + dr;
+                if (this.terrainAt(c, r) === 'f' && this.nearTerrain({ col: c, row: r }, 'w')) return true;
+            }
+        }
+        return false;
+    }
+
+    // Fração das casas em área de risco que estão protegidas
+    floodProtection() {
+        const houses = this.state.buildings.filter(b => b.type === 'house' && this.floodRisk(b) > 0);
+        if (!houses.length) return 1;
+        return houses.filter(h => this.isFloodProtected(h)).length / houses.length;
+    }
+
+    runFlood() {
+        const s = this.state;
+        const f = CONFIG.flood;
+        const mult = (s.techs.includes('drainage') ? 0.5 : 1) * (this.hasDecree('riparian') ? 0.6 : 1);
+        let destroyed = 0;
+        let damaged = 0;
+        let saved = 0;
+        for (const b of [...s.buildings]) {
+            if (b.type === 'dike') continue;
+            const risk = this.floodRisk(b);
+            if (!risk) continue;
+            if (this.isFloodProtected(b)) {
+                saved++;
+                continue;
+            }
+            const chance = f.risk[risk] * mult;
+            if (Math.random() >= chance) {
+                saved++;
+                continue;
+            }
+            if (b.level > 1) {
+                b.level--;
+                damaged++;
+            } else {
+                s.buildings = s.buildings.filter(x => x !== b);
+                destroyed++;
+            }
+        }
+        if (this.ui.selectedId && !this.selected()) this.ui.selectedId = null;
+
+        // Quem perdeu a casa vai para a fila por moradia
+        const st = this.computeStats();
+        const displaced = Math.max(0, s.population - st.housing);
+        s.population -= displaced;
+        s.migrants = Math.min(CONFIG.maxMigrantQueue, s.migrants + displaced);
+        s.floodedUntil = s.day + 4;
+
+        const losses = destroyed + damaged * 0.5;
+        if (losses <= 1) {
+            this.applyEffects({ happiness: 10 });
+        } else {
+            s.discontent = clamp(s.discontent + Math.min(30, destroyed * 3 + damaged * 1.5), 0, 100);
+            s.trust = clamp(s.trust - Math.min(15, losses * 1.5), 0, 100);
+            this.syncHappiness();
+        }
+        s.flood = { destroyed, damaged, saved, displaced };
+
+        const summary = destroyed + damaged === 0
+            ? `A água subiu, mas a cidade estava preparada: nenhum edifício foi atingido${saved ? ` e ${plural(saved, 'construção ficou protegida', 'construções ficaram protegidas')}` : ''}.`
+            : `${plural(destroyed, 'edifício destruído', 'edifícios destruídos')} e ${plural(damaged, 'danificado', 'danificados')}. ` +
+              `${plural(saved, 'construção resistiu', 'construções resistiram')}.` +
+              (displaced ? ` ${plural(displaced, 'morador ficou', 'moradores ficaram')} sem casa e ${displaced === 1 ? 'entrou' : 'entraram'} na fila por moradia.` : '');
+        this.news(destroyed + damaged === 0 ? '🌊 Enchente histórica passa e cidade sai intacta' : `🌊 Enchente atinge a cidade: ${destroyed} edifícios destruídos`);
+        this.showReport('🌊', 'A enchente chegou', summary);
+    }
+
+    // Relatório que pausa o jogo e só tem a opção de continuar
+    showReport(icon, title, text) {
+        const s = this.state;
+        s.decision = { id: 'report', icon, title, text };
+        this.ui.resumeSpeed = this.ui.speed || this.ui.lastSpeed;
+        this.setSpeed(0);
+        this.showDecision();
+    }
+
+    /* ===== Decretos ===== */
+
+    hasDecree(id) {
+        return this.state.decrees.includes(id);
+    }
+
+    pathCount(path) {
+        return this.state.decrees.filter(id => DECREE_BY_ID[id].path === path).length;
+    }
+
+    decreeStatus(d) {
+        const s = this.state;
+        if (s.decrees.includes(d.id)) return { state: 'signed', text: 'Assinado' };
+        const rival = DECREES.find(o => o.pair === d.pair && o.id !== d.id && s.decrees.includes(o.id));
+        if (rival) return { state: 'blocked', text: `Bloqueado por “${rival.name}”` };
+        if (d.requires && this.pathCount(d.path) < d.requires) {
+            return { state: 'locked', text: `Exige ${d.requires} decretos de ${PATHS[d.path].split(' ').slice(1).join(' ')}` };
+        }
+        if (s.decreeCooldown > 0) return { state: 'cooldown', text: `Próximo decreto em ${plural(s.decreeCooldown, 'dia', 'dias')}` };
+        return { state: 'available', text: 'Disponível' };
+    }
+
+    signDecree(id) {
+        const s = this.state;
+        const d = DECREE_BY_ID[id];
+        if (!this.ui.running || !d || this.decreeStatus(d).state !== 'available') return;
+        s.decrees.push(id);
+        s.decreeCooldown = CONFIG.decreeCooldown;
+        if (d.impulse) this.applyEffects(d.impulse);
+        this.toast(`📜 Decreto assinado: <strong>${d.icon} ${d.name}</strong>.`, 'success', 4000);
+        this.news(`📜 Prefeito assina decreto: ${d.name.toLowerCase()}`);
+        this.refresh();
+        this.renderDecrees();
+    }
+
+    /* ===== Promessas ===== */
+
+    promiseOptions() {
+        const valid = PROMISES.filter(p => p.valid(this));
+        const out = [];
+        while (out.length < 3 && valid.length) {
+            out.push(valid.splice(Math.floor(Math.random() * valid.length), 1)[0]);
+        }
+        return out.map(p => ({ id: p.id, ...(p.make ? p.make(this) : {}) }));
+    }
+
+    openPromises() {
+        const s = this.state;
+        if (!this.ui.running || s.decision) return;
+        if (s.promise) {
+            this.toast('Você já tem uma promessa em andamento.', 'warn', 2500);
+            return;
+        }
+        if (s.promiseCooldown > 0) {
+            this.toast(`Os moradores esperam ${plural(s.promiseCooldown, 'dia', 'dias')} antes de ouvir outra promessa.`, 'warn', 3000);
+            return;
+        }
+        this.ui.promiseOptions = this.promiseOptions();
+        if (!this.ui.promiseOptions.length) {
+            this.toast('Não há nada urgente para prometer agora: a cidade está em dia.', 'info', 3000);
+            return;
+        }
+        this.openModal('promises');
+    }
+
+    makePromise(index) {
+        const s = this.state;
+        const option = this.ui.promiseOptions?.[index];
+        if (!this.ui.running || s.promise || s.promiseCooldown > 0 || !option) return;
+        const p = PROMISE_BY_ID[option.id];
+        s.promise = { ...option, daysLeft: p.days };
+        this.applyEffects({ happiness: CONFIG.promise.make });
+        this.toast(`🤝 Promessa feita: <strong>${p.text(s.promise)}</strong> em ${p.days} dias.`, 'info', 4000);
+        this.news(`🤝 Prefeito promete: ${p.text(s.promise).toLowerCase()} em ${p.days} dias`);
+        this.closeModal('promises');
+        this.refresh();
+    }
+
+    updatePromise() {
+        const s = this.state;
+        if (!s.promise) return;
+        const p = PROMISE_BY_ID[s.promise.id];
+        const c = CONFIG.promise;
+        if (p.done(this, s.promise)) {
+            s.trust = clamp(s.trust + c.kept.trust, 0, 100);
+            s.discontent = clamp(s.discontent + c.kept.discontent, 0, 100);
+            s.chronicle.promisesKept++;
+            this.toast(`🤝 <strong>Promessa cumprida:</strong> ${p.text(s.promise)}! +${c.kept.trust} de confiança.`, 'success', 5000);
+            this.news(`✅ Prefeito cumpre a promessa: ${p.text(s.promise).toLowerCase()}`);
+        } else if (--s.promise.daysLeft <= 0) {
+            s.trust = clamp(s.trust + c.broken.trust, 0, 100);
+            s.discontent = clamp(s.discontent + c.broken.discontent, 0, 100);
+            s.chronicle.promisesBroken++;
+            this.toast(`💔 <strong>Promessa quebrada:</strong> ${p.text(s.promise)}. ${signed(c.broken.trust)} de confiança.`, 'danger', 5000);
+            this.news(`💔 Promessa não cumprida: ${p.text(s.promise).toLowerCase()}`);
+        } else {
+            return;
+        }
+        s.promise = null;
+        s.promiseCooldown = CONFIG.promiseCooldown;
+        this.syncHappiness();
+    }
+
+    /* ===== Janelas que pausam o jogo ===== */
+
+    openModal(id) {
+        if (!this.ui.running || this.state.decision) return;
+        this.ui.modalResume = this.ui.speed;
+        this.setSpeed(0);
+        this.ui.modal = id;
+        if (id === 'decrees') this.renderDecrees();
+        if (id === 'promises') this.renderPromiseChoices();
+        $(id).classList.remove('hidden');
+    }
+
+    closeModal(id) {
+        if (this.ui.modal !== id) return;
+        this.ui.modal = null;
+        $(id).classList.add('hidden');
+        if (this.ui.modalResume) this.setSpeed(this.ui.modalResume);
     }
 
     season(day = this.state.day) {
@@ -675,10 +1025,12 @@ class Game {
         const modMul = key => mods.reduce((v, m) => v * (m[key] ?? 1), 1);
         const modSum = key => mods.reduce((v, m) => v + (m[key] || 0), 0);
         const diff = CONFIG.difficulties[s.difficulty] || CONFIG.difficulties.normal;
+        const dec = id => s.decrees.includes(id);
+        const upkeepMult = diff.upkeep * (dec('austerity') ? 0.75 : 1);
 
         const st = {
             housing: 0, jobs: 0, energyProd: 0, energyCons: 0, cleanEnergy: 0, recycleCap: 0, upkeep: 0,
-            industryPollution: 0, greenReduction: 0, research: 0, output: {}
+            industryPollution: 0, greenReduction: 0, research: 0, output: {}, polluters: 0
         };
         const houses = [];
         const shops = [];
@@ -687,7 +1039,8 @@ class Game {
         for (const b of s.buildings) {
             const d = BUILDINGS[b.type];
             const m = levelMult(b.level);
-            st.upkeep += d.upkeep * m * diff.upkeep;
+            st.upkeep += d.upkeep * m * upkeepMult;
+            if (d.pollution > 0) st.polluters++;
             st.jobs += (d.jobs || 0) * m;
             if (d.housing) {
                 const cap = d.housing * m;
@@ -704,7 +1057,7 @@ class Game {
             }
             if (d.energy) st.energyCons += d.energy * m * (b.type === 'house' && has('efficientHomes') ? 0.6 : 1);
             if (d.recycleCapacity) st.recycleCap += d.recycleCapacity * m * (has('recyclePlus') ? 1.5 : 1);
-            if (d.pollution > 0) st.industryPollution += d.pollution * m * (has('filters') ? 0.6 : 1);
+            if (d.pollution > 0) st.industryPollution += d.pollution * m * (has('filters') ? 0.6 : 1) * (dec('greenTax') ? 0.8 : 1);
             if (d.pollution < 0) st.greenReduction += -d.pollution * m;
             if (d.research) st.research += d.research * m;
             if (d.commerce) shops.push(b);
@@ -748,8 +1101,12 @@ class Game {
             hospital: capSum ? cov.hospital / capSum : 0
         };
 
-        // Comércio e indústria dependem de trabalhadores e energia
+        // Comércio e indústria dependem de trabalhadores, energia e decretos
         const occupancy = st.housing ? Math.min(1, pop / st.housing) : 0;
+        const commerceMult = (has('creative') ? 1.5 : 1) * modMul('commerce')
+            * (dec('longShifts') ? 1.3 : 1) * (dec('cars') ? 1.25 : 1) * (dec('rodizio') ? 0.9 : 1);
+        const productionMult = modMul('production')
+            * (dec('longShifts') ? 1.3 : 1) * (dec('cooperatives') ? 0.9 : 1) * (dec('greenTax') ? 0.85 : 1);
         st.commerce = 0;
         for (const shop of shops) {
             const r = this.radiusOf(shop) + 1;
@@ -757,14 +1114,14 @@ class Game {
             const customers = nearby * occupancy;
             const revenue = BUILDINGS.shop.commerce * levelMult(shop.level)
                 * Math.min(1, customers / CONFIG.shopCustomers)
-                * st.staffing * st.energyEfficiency * (has('creative') ? 1.5 : 1) * modMul('commerce');
+                * st.staffing * st.energyEfficiency * commerceMult;
             st.commerce += revenue;
             st.output[shop.id] = { revenue, customers };
         }
         st.production = 0;
         for (const f of factories) {
             const revenue = BUILDINGS.factory.production * levelMult(f.level)
-                * st.staffing * st.energyEfficiency * modMul('production');
+                * st.staffing * st.energyEfficiency * productionMult;
             st.production += revenue;
             st.output[f.id] = { revenue };
         }
@@ -772,34 +1129,51 @@ class Game {
         // Reciclagem e poluição
         st.recyclingRate = pop > 0 ? clamp(st.recycleCap / pop * 100 + s.awareness, 0, 100) : 0;
         st.forest = this.forestCount();
-        st.traffic = pop / 150 * (has('buses') ? 0.5 : 1);
+        st.traffic = pop / 150 * (has('buses') ? 0.5 : 1) * (dec('cars') ? 1.5 : 1) * (dec('rodizio') ? 0.6 : 1);
         st.waste = (pop / 100) * (1 - st.recyclingRate / 100 * 0.8);
+        st.forestAbsorb = st.forest * CONFIG.forestAbsorb * (dec('riparian') ? 1.5 : 1);
         st.pollutionTarget = clamp(
-            3 + st.industryPollution + st.traffic + st.waste
-            - st.greenReduction - st.forest * CONFIG.forestAbsorb - (has('greenRoofs') ? 3 : 0),
+            3 + st.industryPollution + st.traffic + st.waste + (dec('fastLicense') ? 2 : 0)
+            - st.greenReduction - st.forestAbsorb - (has('greenRoofs') ? 3 : 0),
             0, 100);
 
-        // Felicidade: soma de fatores (exibida no tooltip do indicador)
+        // Confiança (o que a prefeitura faz de bom) e insatisfação (o que incomoda)
         const tax = CONFIG.taxes[s.tax];
-        const factors = [
-            ['Base', 48],
-            ['Bairros', st.neighborhood],
-            ['Poluição', -s.pollution * 0.35],
-            ['Desemprego', -20 * st.unemploymentRate],
-            ['Falta de energia', -Math.min(25, st.energyShortage * 100)],
-            ['Impostos', tax.happiness],
-            ['Fila por moradia', s.migrants > 0 ? -Math.min(10, s.migrants / Math.max(pop, 1) * 30) : 0],
+        const mood = s.modifiers.map(m => MODIFIERS[m.id]).filter(m => m.happiness);
+        const trust = [
+            ['Base', 30],
+            ['Bairros', Math.max(0, st.neighborhood)],
+            ['Impostos baixos', Math.max(0, tax.happiness)],
             ['Telhados verdes', has('greenRoofs') ? 4 : 0],
-            ...s.modifiers.filter(m => MODIFIERS[m.id].happiness).map(m => [MODIFIERS[m.id].name, MODIFIERS[m.id].happiness])
+            ['Cooperativas', dec('cooperatives') ? 3 : 0],
+            ['Incentivo ao carro', dec('cars') ? 3 : 0],
+            ...mood.filter(m => m.happiness > 0).map(m => [m.name, m.happiness])
         ];
-        st.happinessFactors = factors.filter(([, v]) => Math.abs(v) >= 0.5);
-        st.happinessTarget = clamp(factors.reduce((sum, [, v]) => sum + v, 0), 0, 100);
+        const discontent = [
+            ['Base', 30],
+            ['Poluição', s.pollution * 0.35],
+            ['Desemprego', 20 * st.unemploymentRate * (dec('cooperatives') ? 0.5 : 1)],
+            ['Falta de energia', Math.min(25, st.energyShortage * 100)],
+            ['Impostos altos', Math.max(0, -tax.happiness)],
+            ['Fila por moradia', s.migrants > 0 ? Math.min(10, s.migrants / Math.max(pop, 1) * 30) : 0],
+            ['Bairros ruins', Math.max(0, -st.neighborhood)],
+            ['Jornada estendida', dec('longShifts') ? 4 : 0],
+            ['Rodízio de veículos', dec('rodizio') ? 4 : 0],
+            ['Corte de serviços', dec('austerity') ? 5 : 0],
+            ...mood.filter(m => m.happiness < 0).map(m => [m.name, -m.happiness])
+        ];
+        st.trustFactors = trust.filter(([, v]) => v >= 0.5);
+        st.discontentFactors = discontent.filter(([, v]) => v >= 0.5);
+        st.trustTarget = clamp(trust.reduce((sum, [, v]) => sum + v, 0), 0, 100);
+        st.discontentTarget = clamp(discontent.reduce((sum, [, v]) => sum + v, 0), 0, 100);
 
         // Economia
         st.residentIncome = pop * CONFIG.incomePerResident * tax.mult * diff.income;
         st.workerIncome = st.employed * CONFIG.incomePerWorker * st.energyEfficiency * tax.mult * diff.income;
+        st.greenTax = dec('greenTax') ? st.polluters * 30 : 0;
         st.loanPayment = s.loan ? s.loan.payment : 0;
-        st.balance = Math.round(st.residentIncome + st.workerIncome + st.commerce + st.production - st.upkeep - st.loanPayment);
+        st.balance = Math.round(st.residentIncome + st.workerIncome + st.commerce + st.production + st.greenTax
+            - st.upkeep - st.loanPayment);
 
         return st;
     }
@@ -887,6 +1261,7 @@ class Game {
         if (s.happiness < 30) {
             const leaving = Math.ceil(s.population * 0.03);
             s.population -= leaving;
+            s.chronicle.left += leaving;
             if (s.day % 3 === 0) this.toast(`😞 ${plural(leaving, 'morador deixou', 'moradores deixaram')} a cidade por insatisfação.`, 'warn');
         }
 
@@ -945,10 +1320,28 @@ class Game {
         return typeof choice.fx === 'function' ? choice.fx(this) : (choice.fx || {});
     }
 
+    // Dilema atual (ou relatório, que só tem "continuar")
+    currentDecision() {
+        const pending = this.state.decision;
+        if (!pending) return null;
+        if (pending.id === 'report') {
+            return { id: 'report', icon: pending.icon, title: pending.title, text: pending.text, choices: [{ label: 'Continuar' }] };
+        }
+        return DECISION_BY_ID[pending.id];
+    }
+
     chooseDecision(index) {
         const s = this.state;
         if (!s.decision) return;
-        const d = DECISION_BY_ID[s.decision.id];
+        const d = this.currentDecision();
+        if (d.id === 'report') {
+            if (index !== 0) return;
+            s.decision = null;
+            $('decision').classList.add('hidden');
+            this.refresh();
+            this.setSpeed(this.ui.resumeSpeed || 1);
+            return;
+        }
         const choice = d.choices[index];
         if (!choice) return;
         const fx = this.decisionFx(choice);
@@ -961,6 +1354,7 @@ class Game {
         if (choice.run) choice.run(this);
         if (choice.news) this.news(choice.news);
         s.decision = null;
+        s.chronicle.choices.push(`${d.id}:${index}`);
         s.recentDecisions = [...s.recentDecisions, d.id].slice(-4);
         $('decision').classList.add('hidden');
         this.toast(`${d.icon} <strong>${d.title}</strong>: ${choice.label.toLowerCase()}.`, 'info', 3000);
@@ -997,6 +1391,7 @@ class Game {
         for (let i = 0; i < n && forests.length; i++) {
             const [f] = forests.splice(Math.floor(Math.random() * forests.length), 1);
             this.setTerrain(f.col, f.row, 'g');
+            this.state.chronicle.forestCut++;
         }
     }
 
@@ -1035,7 +1430,10 @@ class Game {
     applyEffects(fx) {
         const s = this.state;
         if (fx.money) s.money += fx.money;
-        if (fx.happiness) s.happiness = clamp(s.happiness + fx.happiness, 0, 100);
+        // Boas notícias aumentam a confiança; más notícias, a insatisfação
+        if (fx.happiness > 0) s.trust = clamp(s.trust + fx.happiness, 0, 100);
+        if (fx.happiness < 0) s.discontent = clamp(s.discontent - fx.happiness, 0, 100);
+        if (fx.happiness) this.syncHappiness();
         if (fx.pollution) s.pollution = clamp(s.pollution + fx.pollution, 0, 100);
         if (fx.migrants) s.migrants = Math.min(CONFIG.maxMigrantQueue, s.migrants + fx.migrants);
         if (fx.research) s.research += fx.research;
@@ -1072,6 +1470,17 @@ class Game {
         if (d.tech && !s.techs.includes(d.tech)) return `Pesquise “${TECH_BY_ID[d.tech].name}”`;
         if (d.minPop && !s.flags[`unlock_${type}`]) return `Liberado com ${fmt(d.minPop)} habitantes`;
         if (type === 'coal' && s.flags.greenDeal) return 'Proibida pelo acordo verde';
+        if (d.flag && !s.flags[d.flag]) return 'Liberado quando a enchente for confirmada';
+        return null;
+    }
+
+    // Motivo para não construir neste lugar (ou null se pode)
+    placeBlock(type, col, row) {
+        if (this.buildingAt(col, row)) return 'Esse espaço já está ocupado.';
+        if (this.terrainAt(col, row) === 'w') return 'Não dá para construir na água.';
+        const nearWater = this.nearTerrain({ col, row }, 'w');
+        if (BUILDINGS[type].needsWater && !nearWater) return 'O dique precisa ficar na margem da água.';
+        if (this.hasDecree('riparian') && nearWater && type !== 'dike') return 'A mata ciliar protegida proíbe construir na margem.';
         return null;
     }
 
@@ -1082,12 +1491,14 @@ class Game {
         const k = s.streaks;
 
         k.pollution = s.pollution >= CONFIG.limits.pollution ? k.pollution + 1 : 0;
-        k.happiness = s.happiness <= CONFIG.limits.happiness ? k.happiness + 1 : 0;
+        k.discontent = s.discontent >= CONFIG.limits.discontent ? (k.discontent || 0) + 1 : 0;
+        k.trust = s.trust <= CONFIG.limits.trust ? (k.trust || 0) + 1 : 0;
         k.blackout = st.severeBlackout ? k.blackout + 1 : 0;
         k.debt = s.money < 0 ? k.debt + 1 : 0;
 
         if (k.pollution >= g.pollution) return this.endGame('pollution');
-        if (k.happiness >= g.happiness) return this.endGame('happiness');
+        if (k.discontent >= g.discontent) return this.endGame('discontent');
+        if (k.trust >= g.trust) return this.endGame('trust');
         if (k.blackout >= g.blackout) return this.endGame('blackout');
         if (k.debt >= g.debt) return this.endGame('debt');
         if (s.population < CONFIG.minPopulation) return this.endGame('exodus');
@@ -1097,7 +1508,8 @@ class Game {
         if (k.blackout === 1) this.toast('⚡ <strong>Apagões graves!</strong> Construa usinas antes que a cidade pare.', 'danger', 6000);
         if (k.debt === 1) this.toast('💸 <strong>Orçamento negativo!</strong> Aumente os impostos, pegue um empréstimo ou demola construções caras.', 'danger', 6000);
         if (k.pollution === 1) this.toast('☠️ <strong>Poluição crítica!</strong> Construa parques e centros de reciclagem já.', 'danger', 6000);
-        if (k.happiness === 1) this.toast('😡 <strong>Moradores à beira da revolta!</strong>', 'danger', 6000);
+        if (k.discontent === 1) this.toast('😡 <strong>Moradores à beira da revolta!</strong> Reduza a insatisfação já.', 'danger', 6000);
+        if (k.trust === 1) this.toast('🗳️ <strong>A Câmara discute sua saída!</strong> Recupere a confiança: cumpra promessas e resolva pedidos.', 'danger', 6000);
         return false;
     }
 
@@ -1109,7 +1521,7 @@ class Game {
         const size = Math.min(1, s.population / CONFIG.fullCity);
         const parts = [
             { label: '🌿 Meio ambiente', value: (100 - s.pollution) * size, weight: 0.2 },
-            { label: '😊 Felicidade', value: s.happiness, weight: 0.2 },
+            { label: '🤝 Bem-estar', value: s.happiness, weight: 0.2 },
             { label: '👥 População', value: Math.min(100, s.population / 18), weight: 0.2 },
             { label: '💼 Emprego', value: st.workforce ? st.employed / st.workforce * 100 : 0, weight: 0.1 },
             { label: '♻️ Reciclagem', value: st.recyclingRate * size, weight: 0.1 },
@@ -1119,6 +1531,8 @@ class Game {
         let score = parts.reduce((sum, p) => sum + p.value * p.weight, 0);
         score += Math.min(5, s.eventsResolved);
         score += s.missionsDone.length / MISSIONS.length * 5;
+        // Promessas: cumprir vale pontos, quebrar tira
+        score += Math.min(4, s.chronicle.promisesKept * 1.5) - s.chronicle.promisesBroken * 2;
         score *= CONFIG.difficulties[s.difficulty].score;
         // Derrota: a nota é proporcional ao tempo de mandato cumprido
         if (s.day < CONFIG.maxDays) score *= s.day / CONFIG.maxDays;
@@ -1132,6 +1546,9 @@ class Game {
         this.ui.running = false;
         clearInterval(this.ui.timer);
         this.ui.timer = null;
+        this.state.decision = null;
+        this.ui.modal = null;
+        ['decision', 'decrees', 'promises'].forEach(id => $(id).classList.add('hidden'));
         this.clearSave();
         this.refresh();
         this.renderSpeed();
@@ -1167,7 +1584,7 @@ class Game {
         const items = [
             [fmt(s.population), 'habitantes'],
             [money(s.money), 'em caixa'],
-            [`${fmt(s.happiness)}%`, 'felicidade'],
+            [`${fmt(s.trust)}%`, 'confiança'],
             [`${fmt(s.pollution)}%`, 'poluição'],
             [fmt(s.buildings.length), 'construções'],
             [`${s.techs.length}/${TECHS.length}`, 'tecnologias'],
@@ -1176,8 +1593,60 @@ class Game {
         ];
         $('end-stats').innerHTML = items.map(([v, l]) => `<div><strong>${v}</strong><span>${l}</span></div>`).join('');
 
+        const epilogue = this.epilogue(reason);
+        $('end-verdict').textContent = epilogue.verdict;
+        $('end-epilogue').innerHTML = epilogue.lines.map(l => `<li>${l}</li>`).join('');
+
         $('end-screen').classList.remove('hidden');
         return true;
+    }
+
+    // Retrospectiva das escolhas e uma frase que resume o tipo de gestão
+    epilogue(reason) {
+        const s = this.state;
+        const c = s.chronicle;
+        const prog = this.pathCount('progress');
+        const pres = this.pathCount('preservation');
+        const chose = (id, index) => c.choices.includes(`${id}:${index}`);
+        const lines = [];
+
+        if (s.decrees.length) {
+            const names = s.decrees.map(id => DECREE_BY_ID[id].name.toLowerCase()).join(', ');
+            lines.push(`📜 Assinou ${plural(s.decrees.length, 'decreto', 'decretos')}: ${names}.`);
+        } else {
+            lines.push('📜 Governou sem assinar nenhum decreto.');
+        }
+        lines.push(c.forestCut
+            ? `🌲 Derrubou ${plural(c.forestCut, 'área', 'áreas')} de mata.`
+            : '🌲 Não derrubou nenhuma área de mata.');
+        if (c.promisesKept || c.promisesBroken) {
+            lines.push(`🤝 Cumpriu ${plural(c.promisesKept, 'promessa', 'promessas')} e quebrou ${fmt(c.promisesBroken)}.`);
+        }
+        if (s.flood) {
+            const f = s.flood;
+            lines.push(f.destroyed + f.damaged === 0
+                ? '🌊 Atravessou a enchente sem perder nenhum edifício.'
+                : `🌊 Na enchente, perdeu ${plural(f.destroyed, 'edifício', 'edifícios')} e teve ${fmt(f.damaged)} danificados.`);
+        }
+        if (chose('mining', 0)) lines.push('⛏️ Vendeu parte da mata para uma mineradora.');
+        if (chose('greenDeal', 0)) lines.push('🌍 Assinou o acordo verde internacional.');
+        if (chose('strike', 1)) lines.push('✊ Negou o bônus aos operários em greve.');
+        if (chose('flu', 1)) lines.push('🤒 Esperou o surto de gripe passar sem vacinar.');
+        if (c.left > 0) lines.push(`🚶 ${plural(c.left, 'morador deixou', 'moradores deixaram')} a cidade por insatisfação ou doença.`);
+        lines.push(`👥 A cidade chegou a ${fmt(c.peakPop)} habitantes no seu auge.`);
+
+        const big = s.population >= 900;
+        const clean = s.pollution < 30;
+        let verdict;
+        if (reason !== 'victory') verdict = 'O mandato terminou antes da hora. A cidade seguirá sem você.';
+        else if (s.flood && s.flood.destroyed >= 4) verdict = 'A água levou o que o planejamento não protegeu.';
+        else if (c.promisesBroken >= 2 && c.promisesBroken > c.promisesKept) verdict = 'Os moradores vão lembrar mais das promessas quebradas do que das obras.';
+        else if (big && clean && pres >= prog) verdict = 'Cidade-modelo: EcoCity provou que dá para crescer sem destruir.';
+        else if (big && !clean && prog > pres) verdict = 'Próspera e cinzenta: a cidade enriqueceu, mas o ar cobra a conta.';
+        else if (big && clean) verdict = 'Uma cidade grande e limpa, construída com pragmatismo.';
+        else if (!big && clean) verdict = 'Uma cidade pequena e verde, que nunca chegou a decolar.';
+        else verdict = 'Uma gestão de altos e baixos: nem paraíso verde, nem cidade cinzenta.';
+        return { verdict, lines };
     }
 
     /* ===== Jornal e histórico ===== */
@@ -1199,8 +1668,9 @@ class Game {
         if (s.pollution > 60) options.push(`Ar pesado: poluição chega a ${fmt(s.pollution)}% e moradores reclamam`);
         if (st.unemploymentRate > 0.2) options.push(`Desemprego atinge ${fmt(st.unemploymentRate * 100)}% e preocupa famílias`);
         if (!st.energyOk) options.push('Apagões viram rotina e comerciantes pedem novas usinas');
-        if (s.happiness >= 70) options.push(`Pesquisa: ${fmt(s.happiness)}% dos moradores aprovam a gestão`);
-        if (s.happiness < 35) options.push(`Aprovação do prefeito despenca para ${fmt(s.happiness)}%`);
+        if (s.trust >= 65) options.push(`Pesquisa: ${fmt(s.trust)}% dos moradores confiam na prefeitura`);
+        if (s.trust < 25) options.push(`Confiança no prefeito despenca para ${fmt(s.trust)}%`);
+        if (s.discontent >= 60) options.push(`Protestos crescem: insatisfação chega a ${fmt(s.discontent)}%`);
         if (growth >= 40) options.push(`Cidade ganha ${fmt(growth)} novos moradores na semana`);
         if (growth <= -20) options.push(`${fmt(-growth)} moradores deixaram a cidade nesta semana`);
         if (st.recyclingRate >= 60) options.push(`Cidade recicla ${fmt(st.recyclingRate)}% do lixo e vira exemplo`);
@@ -1212,7 +1682,10 @@ class Game {
 
     recordHistory() {
         const s = this.state;
-        s.history.push({ day: s.day, pop: s.population, money: s.money, hap: Math.round(s.happiness), pol: Math.round(s.pollution) });
+        s.history.push({
+            day: s.day, pop: s.population, money: s.money,
+            hap: Math.round(s.happiness), tru: Math.round(s.trust), pol: Math.round(s.pollution)
+        });
         if (s.history.length > CONFIG.maxDays + 5) s.history.shift();
     }
 
@@ -1245,12 +1718,17 @@ class Game {
 
     // Cada construção do mesmo tipo encarece a próxima (terrenos e obras ficam mais caros)
     costOf(type) {
-        const mult = Math.min(CONFIG.maxCostMult, 1 + CONFIG.costGrowth * this.count(type));
+        const mult = Math.min(CONFIG.maxCostMult, 1 + CONFIG.costGrowth * this.count(type))
+            * (this.hasDecree('fastLicense') ? 0.8 : 1);
         return Math.round(BUILDINGS[type].cost * mult / 50) * 50;
     }
 
+    forestCost() {
+        return this.hasDecree('fastLicense') ? 0 : CONFIG.clearForestCost;
+    }
+
     buildCost(type, col, row) {
-        return this.costOf(type) + (this.terrainAt(col, row) === 'f' ? CONFIG.clearForestCost : 0);
+        return this.costOf(type) + (this.terrainAt(col, row) === 'f' ? this.forestCost() : 0);
     }
 
     setTool(type) {
@@ -1271,8 +1749,8 @@ class Game {
         if (!this.ui.running) return;
         const b = this.buildingAt(col, row);
         if (this.ui.tool) {
-            if (b) this.toast('Esse espaço já está ocupado.', 'warn', 2500);
-            else if (this.terrainAt(col, row) === 'w') this.toast('Não dá para construir na água.', 'warn', 2500);
+            const block = this.placeBlock(this.ui.tool, col, row);
+            if (block) this.toast(block, 'warn', 2500);
             else this.place(this.ui.tool, col, row);
             return;
         }
@@ -1288,7 +1766,10 @@ class Game {
             return;
         }
         const firstOfType = this.count(type) === 0;
-        if (this.terrainAt(col, row) === 'f') this.setTerrain(col, row, 'g');
+        if (this.terrainAt(col, row) === 'f') {
+            this.setTerrain(col, row, 'g');
+            this.state.chronicle.forestCut++;
+        }
         this.state.money -= cost;
         const b = this.addBuilding(type, col, row);
         this.ui.justBuilt = b.id;
@@ -1426,7 +1907,7 @@ class Game {
     loadSave() {
         try {
             const data = JSON.parse(localStorage.getItem(CONFIG.saveKey));
-            if (data && data.version === 2 && Array.isArray(data.buildings) && data.day < CONFIG.maxDays
+            if (data && data.version === 3 && Array.isArray(data.buildings) && data.day < CONFIG.maxDays
                 && typeof data.terrain === 'string' && data.terrain.length === CONFIG.cols * CONFIG.rows) {
                 return Object.assign(Game.initialState(data.difficulty, data.seed), data);
             }
@@ -1498,7 +1979,7 @@ class Game {
         const bar = $('toolbar');
         bar.innerHTML = BUILD_ORDER.map((type, i) => {
             const d = BUILDINGS[type];
-            const key = (i + 1) % 10;
+            const key = BUILD_KEYS[i];
             return `<button class="tool" data-type="${type}" style="--b-color:${d.color}">
                 <span class="tool-key">${key}</span>
                 <span class="tool-icon">${d.icons[0]}</span>
@@ -1553,6 +2034,22 @@ class Game {
         });
         $('btn-campaign').addEventListener('click', () => this.launchCampaign());
         $('btn-loan').addEventListener('click', () => this.takeLoan());
+
+        // Decretos e promessas
+        $('btn-decrees').addEventListener('click', () => this.openModal('decrees'));
+        $('decrees-close').addEventListener('click', () => this.closeModal('decrees'));
+        $('decree-list').addEventListener('click', e => {
+            const btn = e.target.closest('[data-decree]');
+            if (btn) this.signDecree(btn.dataset.decree);
+        });
+        $('promise-box').addEventListener('click', e => {
+            if (e.target.closest('[data-act="promise"]')) this.openPromises();
+        });
+        $('promises-close').addEventListener('click', () => this.closeModal('promises'));
+        $('promise-choices').addEventListener('click', e => {
+            const btn = e.target.closest('[data-promise]');
+            if (btn) this.makePromise(Number(btn.dataset.promise));
+        });
 
         $('views').addEventListener('click', e => {
             const btn = e.target.closest('[data-view]');
@@ -1609,13 +2106,21 @@ class Game {
         document.addEventListener('keydown', e => {
             if (!this.ui.running || e.ctrlKey || e.metaKey || e.altKey) return;
             if (this.state.decision) {
-                const index = Number(e.key) - 1;
+                const index = e.key === 'Enter' && this.state.decision.id === 'report' ? 0 : Number(e.key) - 1;
                 if (index >= 0 && index < 3) this.chooseDecision(index);
                 return;
             }
-            const index = e.key === '0' ? 9 : Number(e.key) - 1;
+            if (this.ui.modal) {
+                if (e.key === 'Escape') this.closeModal(this.ui.modal);
+                return;
+            }
+            const index = BUILD_KEYS.indexOf(e.key);
             if (index >= 0 && index < BUILD_ORDER.length) {
                 this.setTool(BUILD_ORDER[index]);
+            } else if (e.key === 'd' || e.key === 'D') {
+                this.openModal('decrees');
+            } else if (e.key === 'p' || e.key === 'P') {
+                this.openPromises();
             } else if (e.key === ' ') {
                 e.preventDefault();
                 this.togglePause();
@@ -1724,6 +2229,7 @@ class Game {
             btn.classList.toggle('active', btn.dataset.view === this.ui.view));
         $('view-legend').textContent = VIEWS[this.ui.view].legend;
         $('view-legend').hidden = this.ui.view === 'normal';
+        $('map-area').classList.toggle('with-legend', this.ui.view !== 'normal');
     }
 
     renderStats() {
@@ -1750,12 +2256,17 @@ class Game {
             ? `<span class="alert">${plural(s.migrants, 'pessoa', 'pessoas')} na fila por moradia</span>`
             : `Moradias: ${fmt(s.population)}/${fmt(st.housing)}`;
 
-        // Felicidade
-        $('ui-happiness').textContent = `${fmt(s.happiness)}%`;
-        meter('bar-happiness', s.happiness, level(s.happiness, 60, 30));
-        $('sub-happiness').innerHTML = trend(s.happiness, st.happinessTarget, true);
-        $('stat-happiness').title = 'Fatores da felicidade:\n' +
-            st.happinessFactors.map(([k, v]) => `${k}: ${signed(v)}`).join('\n');
+        // Confiança e insatisfação
+        const tip = (title, factors) => `${title}\n` + factors.map(([k, v]) => `${k}: +${fmtDec(v)}`).join('\n');
+        $('ui-trust').textContent = `${fmt(s.trust)}%`;
+        meter('bar-trust', s.trust, level(s.trust, 50, 25));
+        $('sub-trust').innerHTML = `${trend(s.trust, st.trustTarget, true)} · bem-estar ${fmt(s.happiness)}%`;
+        $('stat-trust').title = tip('Confiança sobe com bons bairros, impostos baixos e promessas cumpridas. Abaixo de 10% por 3 dias, a Câmara tira você do cargo.', st.trustFactors);
+
+        $('ui-discontent').textContent = `${fmt(s.discontent)}%`;
+        meter('bar-discontent', s.discontent, s.discontent < 40 ? 'good' : s.discontent < 65 ? 'warn' : 'bad');
+        $('sub-discontent').innerHTML = trend(s.discontent, st.discontentTarget, false);
+        $('stat-discontent').title = tip('Insatisfação sobe com poluição, desemprego, apagões, fila por moradia e decretos duros. Acima de 85% por 3 dias, vem a revolta.', st.discontentFactors);
 
         // Bairros
         const nb = st.neighborhood;
@@ -1808,6 +2319,7 @@ class Game {
             ['Impostos dos trabalhadores', st.workerIncome],
             ['Comércio', st.commerce],
             ['Indústria', st.production],
+            ['Imposto verde', st.greenTax],
             ['Manutenção', -st.upkeep]
         ];
         if (st.loanPayment) rows.push([`Empréstimo (${this.state.loan.daysLeft} dias)`, -st.loanPayment]);
@@ -1839,6 +2351,80 @@ class Game {
             ? `🏦 Pagando: ${money(s.loan.payment)}/dia por ${plural(s.loan.daysLeft, 'dia', 'dias')}`
             : `🏦 Empréstimo de ${money(l.amount)}`;
         $('loan-hint').textContent = `Devolve ${money(l.payment * l.days)} em ${l.days} parcelas diárias de ${money(l.payment)}.`;
+
+        this.renderGovernment();
+    }
+
+    // Cartão "Governo": decretos e promessa em andamento
+    renderGovernment() {
+        const s = this.state;
+        const prog = this.pathCount('progress');
+        const pres = this.pathCount('preservation');
+        $('path-badge').textContent = prog || pres ? `⚙️ ${prog} · 🌿 ${pres}` : '';
+        $('path-badge').title = 'Decretos de progresso e de preservação assinados';
+
+        const btn = $('btn-decrees');
+        btn.disabled = !this.ui.running;
+        const available = DECREES.filter(d => this.decreeStatus(d).state === 'available').length;
+        btn.textContent = s.decreeCooldown > 0
+            ? `📜 Decretos · próximo em ${plural(s.decreeCooldown, 'dia', 'dias')}`
+            : `📜 Decretos${available ? ` · ${available} disponíveis` : ''}`;
+        btn.classList.toggle('btn-glow', this.ui.running && s.decreeCooldown === 0 && available > 0);
+        $('decree-hint').textContent = s.decrees.length
+            ? `Em vigor: ${s.decrees.map(id => DECREE_BY_ID[id].icon).join(' ')}`
+            : 'Leis que não podem ser revogadas. Cada uma traz um ganho e um custo.';
+
+        const box = $('promise-box');
+        if (s.promise) {
+            const p = PROMISE_BY_ID[s.promise.id];
+            const urgent = s.promise.daysLeft <= 2;
+            box.innerHTML = `<div class="promise ${urgent ? 'urgent' : ''}">
+                <span class="promise-icon">${p.icon}</span>
+                <div><strong>${p.text(s.promise)}</strong>
+                <span>Faltam ${plural(s.promise.daysLeft, 'dia', 'dias')} · cumprir: +${CONFIG.promise.kept.trust} 🤝 · falhar: ${signed(CONFIG.promise.broken.trust)} 🤝</span></div>
+            </div>`;
+        } else {
+            const wait = s.promiseCooldown > 0;
+            box.innerHTML = `<button class="btn btn-secondary btn-block" data-act="promise" ${!this.ui.running || wait ? 'disabled' : ''}>
+                🤝 ${wait ? `Nova promessa em ${plural(s.promiseCooldown, 'dia', 'dias')}` : 'Fazer uma promessa'}
+            </button>`;
+        }
+    }
+
+    renderDecrees() {
+        const s = this.state;
+        const pairs = Object.entries(DECREE_PAIRS).map(([pair, label]) => {
+            const cards = DECREES.filter(d => d.pair === pair).map(d => {
+                const st = this.decreeStatus(d);
+                const action = st.state === 'available'
+                    ? `<button class="btn btn-primary small" data-decree="${d.id}">Assinar</button>`
+                    : `<span class="decree-status">${st.state === 'signed' ? '✔ ' : ''}${st.text}</span>`;
+                return `<article class="decree path-${d.path} ${st.state}">
+                    <header><span class="decree-icon">${d.icon}</span><strong>${d.name}</strong><span class="decree-path">${PATHS[d.path]}</span></header>
+                    <p class="decree-gain">➕ ${d.gain}</p>
+                    <p class="decree-cost">➖ ${d.cost}</p>
+                    ${d.impulse ? `<p class="decree-impulse">Ao assinar: ${effectsText(d.impulse)}</p>` : ''}
+                    <footer>${action}</footer>
+                </article>`;
+            }).join('<span class="decree-or">ou</span>');
+            return `<section class="decree-pair"><h4>${label}</h4><div class="decree-row">${cards}</div></section>`;
+        }).join('');
+        $('decree-list').innerHTML = pairs;
+        $('decrees-sub').textContent = s.decreeCooldown > 0
+            ? `O próximo decreto pode ser assinado em ${plural(s.decreeCooldown, 'dia', 'dias')}.`
+            : 'Você pode assinar um decreto agora. Não há como voltar atrás.';
+    }
+
+    renderPromiseChoices() {
+        const options = this.ui.promiseOptions || [];
+        $('promise-choices').innerHTML = options.map((o, i) => {
+            const p = PROMISE_BY_ID[o.id];
+            return `<button class="choice" data-promise="${i}">
+                <span class="choice-key">${p.icon}</span>
+                <strong>${p.text(o)}</strong>
+                <span>Prazo de ${p.days} dias · ao prometer: +${CONFIG.promise.make} 🤝 · cumprir: +${CONFIG.promise.kept.trust} 🤝 · falhar: ${signed(CONFIG.promise.broken.trust)} 🤝 e +${CONFIG.promise.broken.discontent} 😠</span>
+            </button>`;
+        }).join('');
     }
 
     renderMap() {
@@ -1866,7 +2452,7 @@ class Game {
                 if (terrain === 'f') {
                     const trees = ['🌲🌳', '🌳🌲', '🌲🌲', '🌲'][Math.floor(cellHash(i + 7) * 4)];
                     cell.innerHTML = `<span class="trees">${trees}</span>`;
-                    cell.title = `Mata · construir aqui custa +${money(CONFIG.clearForestCost)}`;
+                    cell.title = `Mata · construir aqui custa +${money(this.forestCost())}`;
                 } else {
                     cell.innerHTML = '';
                     if (terrain === 'w') cell.title = 'Água';
@@ -1894,6 +2480,12 @@ class Game {
         map.classList.toggle('strike', strike);
         map.classList.toggle('winter', this.season().name === 'Inverno');
         map.classList.toggle('autumn', this.season().name === 'Outono');
+        // Áreas alagadas por alguns dias depois da enchente
+        const flooding = s.floodedUntil >= s.day;
+        this.cells.forEach((cell, i) => {
+            const pos = { col: i % CONFIG.cols, row: Math.floor(i / CONFIG.cols) };
+            cell.classList.toggle('flooded', flooding && this.floodRisk(pos) > 0 && !this.isFloodProtected(pos));
+        });
         // Células redesenhadas perdem as classes do mapa de calor e do alcance
         if (changed && this.ui.view !== 'normal') this.renderOverlay();
         this.updateRange();
@@ -1944,6 +2536,14 @@ class Game {
                 color = v > 0.3 ? `rgba(160, 90, 60, ${Math.min(0.8, v / 12)})`
                     : v < -0.3 ? `rgba(60, 207, 126, ${Math.min(0.45, -v / 8)})` : 'transparent';
                 label = v >= 1 ? fmt(v) : '';
+            } else if (view === 'flood') {
+                const risk = this.floodRisk(pos);
+                if (risk) {
+                    const safe = this.isFloodProtected(pos);
+                    color = safe ? 'rgba(90, 169, 230, 0.4)'
+                        : ['', 'rgba(245, 200, 66, 0.35)', 'rgba(245, 150, 66, 0.5)', 'rgba(239, 91, 91, 0.6)'][risk];
+                    label = safe ? '🛡' : ['', 'baixo', 'médio', 'alto'][risk];
+                }
             } else if (view === 'services') {
                 if (terrain !== 'w') {
                     const n = new Set(services.filter(x => (x.col !== col || x.row !== row) && dist(x, pos) <= this.radiusOf(x)).map(x => x.type)).size;
@@ -1974,13 +2574,14 @@ class Game {
             level = b.level;
         }
         const n = type && NEIGHBOR[type];
-        if (!center || !n) return;
-        const r = this.radiusOf({ type, level });
+        const protect = type && BUILDINGS[type].protect;
+        if (!center || (!n && !protect)) return;
+        const r = n ? this.radiusOf({ type, level }) : protect;
         for (let row = center.row - r; row <= center.row + r; row++) {
             for (let col = center.col - r; col <= center.col + r; col++) {
                 if (col < 0 || row < 0 || col >= CONFIG.cols || row >= CONFIG.rows) continue;
                 if (col === center.col && row === center.row) continue;
-                this.cells[row * CONFIG.cols + col].classList.add(n.nuisance ? 'in-range-bad' : 'in-range');
+                this.cells[row * CONFIG.cols + col].classList.add(n?.nuisance ? 'in-range-bad' : 'in-range');
             }
         }
     }
@@ -1998,7 +2599,7 @@ class Game {
         }
         const col = +cell.dataset.col;
         const row = +cell.dataset.row;
-        const blocked = !!this.buildingAt(col, row) || this.terrainAt(col, row) === 'w';
+        const blocked = !!this.placeBlock(this.ui.tool, col, row);
         const ok = !blocked && this.state.money >= this.buildCost(this.ui.tool, col, row);
         cell.classList.add(ok ? 'preview-ok' : 'preview-bad');
         if (!blocked) cell.dataset.ghost = BUILDINGS[this.ui.tool].icons[0];
@@ -2008,11 +2609,21 @@ class Game {
     // Dica sobre o que acontece se construir neste lugar
     placementInsight(type, pos) {
         const s = this.state;
-        if (this.buildingAt(pos.col, pos.row)) return '<span class="hint-warn">Espaço ocupado</span>';
+        const block = this.placeBlock(type, pos.col, pos.row);
+        if (block) return `<span class="hint-warn">${block}</span>`;
         const terrain = this.terrainAt(pos.col, pos.row);
-        if (terrain === 'w') return '<span class="hint-warn">Não dá para construir na água</span>';
         const parts = [];
-        if (terrain === 'f') parts.push(`<span class="hint-warn">🌲 Desmatar: +${money(CONFIG.clearForestCost)} e menos mata para limpar o ar</span>`);
+        if (terrain === 'f') {
+            const riparian = this.nearTerrain(pos, 'w') ? ' (é mata ciliar: protege da enchente)' : '';
+            parts.push(`<span class="hint-warn">🌲 Desmatar: +${money(this.forestCost())} e menos mata para limpar o ar${riparian}</span>`);
+        }
+        if (type === 'dike') {
+            const covered = s.buildings.filter(b => b.type !== 'dike' && this.floodRisk(b) > 0 && dist(b, pos) <= BUILDINGS.dike.protect);
+            const fresh = covered.filter(b => !this.isFloodProtected(b)).length;
+            parts.push(`<span class="${fresh ? 'hint-good' : ''}">Protege ${plural(covered.length, 'construção em risco', 'construções em risco')} (${fresh} hoje desprotegidas)</span>`);
+        } else if (this.floodRisk(pos) && s.day < CONFIG.flood.day && !this.isFloodProtected(pos)) {
+            parts.push(`<span class="hint-warn">🌊 Área de risco de enchente${!s.flags.floodKnown && s.day >= CONFIG.flood.rumor ? ' (há rumores de chuva forte)' : ''}</span>`);
+        }
 
         const houses = s.buildings.filter(b => b.type === 'house');
         const r = NEIGHBOR[type] ? this.radiusOf({ type, level: 1 }) : 0;
@@ -2103,6 +2714,7 @@ class Game {
         if (d.production) out.push(['💰 Produção', output ? `${money(output.revenue)}/dia` : `${money(d.production * m)}/dia`]);
         if (d.recycleCapacity) out.push(['♻️ Recicla lixo de', `${fmt(d.recycleCapacity * m * (has('recyclePlus') ? 1.5 : 1))} moradores`]);
         if (d.research) out.push(['🔬 Inovação', `+${fmtDec(d.research * m)}/dia`]);
+        if (d.protect) out.push(['🌊 Protege da enchente', `raio de ${d.protect} quadras`]);
         if (n) out.push([n.nuisance ? '🏘️ Incomoda casas a' : '🏘️ Valoriza casas a', `${this.radiusOf({ type, level })} quadras (${signed(n.value)} 😊)`]);
         if (d.pollution) out.push(['💨 Poluição', signed(d.pollution * m * (d.pollution > 0 && has('filters') ? 0.6 : 1))]);
         const diff = CONFIG.difficulties[s.difficulty] || CONFIG.difficulties.normal;
@@ -2296,8 +2908,18 @@ class Game {
             if (k.blackout > 0) alerts.push(['danger', `⚡ Apagões graves! Cidade para em ${left(g.blackout, k.blackout)}`]);
             else if (!st.energyOk) alerts.push(['warn', `⚡ Energia insuficiente (falta ${fmt(st.energyShortage * 100)}%): construa uma usina`]);
 
-            if (k.happiness > 0) alerts.push(['danger', `😡 Revolta em ${left(g.happiness, k.happiness)}!`]);
-            else if (s.happiness < 30) alerts.push(['warn', `😞 Moradores infelizes estão indo embora (${fmt(s.population)} restantes)`]);
+            if (k.discontent > 0) alerts.push(['danger', `😡 Revolta em ${left(g.discontent, k.discontent)}!`]);
+            else if (s.discontent >= 70) alerts.push(['warn', `😠 Insatisfação em ${fmt(s.discontent)}%: a revolta começa em ${CONFIG.limits.discontent}%`]);
+            if (k.trust > 0) alerts.push(['danger', `🗳️ Moção de desconfiança em ${left(g.trust, k.trust)}!`]);
+            else if (s.trust <= 20) alerts.push(['warn', `🤝 Confiança em ${fmt(s.trust)}%: cumpra promessas e atenda pedidos`]);
+            if (s.happiness < 30 && !k.discontent) alerts.push(['warn', `😞 Moradores estão indo embora (${fmt(s.population)} restantes)`]);
+
+            // Contagem regressiva da enchente
+            const toFlood = CONFIG.flood.day - s.day;
+            if (s.flags.floodKnown && toFlood > 0) {
+                const type = toFlood <= 5 ? 'danger' : s.day >= CONFIG.flood.warning ? 'warn' : 'info';
+                alerts.push([type, `🌊 Enchente em ${plural(toFlood, 'dia', 'dias')} · ${fmt(this.floodProtection() * 100)}% das casas em risco protegidas`]);
+            }
 
             if (s.money < 0) alerts.push(['danger', `💸 Orçamento negativo! Falência em ${left(g.debt, k.debt)}`]);
             else if (st.balance < 0) alerts.push(['warn', `📉 A cidade gasta mais do que arrecada (${money(st.balance)}/dia)`]);
@@ -2316,7 +2938,7 @@ class Game {
     showDecision() {
         const s = this.state;
         if (!s.decision) return;
-        const d = DECISION_BY_ID[s.decision.id];
+        const d = this.currentDecision();
         $('decision-icon').textContent = d.icon;
         $('decision-title').textContent = d.title;
         $('decision-text').textContent = d.text;
@@ -2324,7 +2946,7 @@ class Game {
             const fx = this.decisionFx(c);
             const fxText = effectsText(fx);
             const cantPay = fx.money < 0 && s.money < -fx.money;
-            const details = [fxText, c.note].filter(Boolean).join(' · ') || 'Sem efeitos';
+            const details = [fxText, c.note].filter(Boolean).join(' · ') || (d.id === 'report' ? 'Voltar ao jogo' : 'Sem efeitos');
             return `<button class="choice" data-choice="${i}" ${cantPay ? 'disabled' : ''}>
                 <span class="choice-key">${i + 1}</span>
                 <strong>${c.label}</strong>
