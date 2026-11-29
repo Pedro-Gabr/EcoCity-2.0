@@ -58,10 +58,15 @@
                     <div class="meter"><div class="meter-fill info" id="bar-population"></div></div>
                     <div class="stat-sub" id="sub-population"></div>
                 </div>
-                <div class="stat has-tip" id="stat-happiness">
-                    <div class="stat-head"><span>😊 Felicidade</span><span class="stat-value" id="ui-happiness">60%</span></div>
-                    <div class="meter"><div class="meter-fill" id="bar-happiness"></div></div>
-                    <div class="stat-sub" id="sub-happiness"></div>
+                <div class="stat has-tip" id="stat-trust">
+                    <div class="stat-head"><span>🤝 Confiança</span><span class="stat-value" id="ui-trust">40%</span></div>
+                    <div class="meter"><div class="meter-fill" id="bar-trust"></div></div>
+                    <div class="stat-sub" id="sub-trust"></div>
+                </div>
+                <div class="stat has-tip" id="stat-discontent">
+                    <div class="stat-head"><span>😠 Insatisfação</span><span class="stat-value" id="ui-discontent">28%</span></div>
+                    <div class="meter"><div class="meter-fill" id="bar-discontent"></div></div>
+                    <div class="stat-sub" id="sub-discontent"></div>
                 </div>
                 <div class="stat" title="Média da valorização das casas pela vizinhança. Entra direto na felicidade.">
                     <div class="stat-head"><span>🏘️ Bairros</span><span class="stat-value" id="ui-neighborhood">0</span></div>
@@ -92,6 +97,13 @@
         </section>
 
         <section class="card">
+            <h3>Governo <span class="badge" id="path-badge"></span></h3>
+            <button class="btn btn-secondary btn-block" id="btn-decrees">📜 Decretos</button>
+            <p class="hint" id="decree-hint"></p>
+            <div id="promise-box"></div>
+        </section>
+
+        <section class="card">
             <h3>Histórico</h3>
             <div class="tabs" id="chart-tabs" role="group" aria-label="Indicador do gráfico"></div>
             <svg class="chart" id="chart" viewBox="0 0 300 90" preserveAspectRatio="none" aria-hidden="true"></svg>
@@ -114,7 +126,7 @@
 
         <section class="card">
             <h3>Campanha ambiental</h3>
-            <p class="hint">+10 de felicidade por 5 dias e mais consciência sobre reciclagem.</p>
+            <p class="hint">+10 de confiança por 5 dias e mais consciência sobre reciclagem.</p>
             <button class="btn btn-secondary btn-block" id="btn-campaign">📢 Lançar campanha</button>
         </section>
     </aside>
@@ -173,6 +185,29 @@
     </div>
 </div>
 
+<!-- Decretos: leis sem volta, em pares de progresso e preservação -->
+<div class="overlay hidden" id="decrees">
+    <div class="dialog dialog-wide" role="dialog" aria-labelledby="decrees-title">
+        <button class="icon-btn dialog-close" id="decrees-close" aria-label="Fechar">✕</button>
+        <div class="hero-icon">📜</div>
+        <h2 id="decrees-title">Decretos municipais</h2>
+        <p class="lead">Cada decreto vale até o fim do mandato. Em cada par, assinar um bloqueia o outro. As medidas extremas exigem dois decretos do mesmo caminho.</p>
+        <p class="decrees-sub" id="decrees-sub"></p>
+        <div class="decree-list" id="decree-list"></div>
+    </div>
+</div>
+
+<!-- Promessas: meta com prazo -->
+<div class="overlay hidden" id="promises">
+    <div class="dialog dialog-small" role="dialog" aria-labelledby="promises-title">
+        <button class="icon-btn dialog-close" id="promises-close" aria-label="Fechar">✕</button>
+        <div class="hero-icon">🤝</div>
+        <h2 id="promises-title">Que promessa fazer?</h2>
+        <p class="lead">Prometer já anima os moradores. Cumprir no prazo rende muita confiança; quebrar a promessa custa caro.</p>
+        <div class="choices" id="promise-choices"></div>
+    </div>
+</div>
+
 <!-- Tela inicial -->
 <div class="overlay" id="start-screen">
     <div class="dialog">
@@ -184,7 +219,8 @@
             <div><span>🏘️</span><strong>Planeje os bairros</strong><p>Casas valem mais perto de parques, escolas, hospitais, comércio, rios e matas, e menos perto de indústrias. Use os mapas de calor.</p></div>
             <div><span>⚡</span><strong>Equilibre a cidade</strong><p>Empregos, energia e moradia fazem a cidade crescer. As estações mudam a produção de energia. Termelétricas são baratas, mas poluem muito.</p></div>
             <div><span>🔬</span><strong>Inove</strong><p>Escolas geram pontos de pesquisa para liberar tecnologias verdes, como energia eólica e filtros industriais.</p></div>
-            <div><span>⚖️</span><strong>Decida</strong><p>Dilemas aparecem pelo caminho. Pedidos e missões rendem dinheiro, e os alertas avisam antes de cada derrota.</p></div>
+            <div><span>📜</span><strong>Governe</strong><p>Assine decretos sem volta, entre progresso e preservação. Faça promessas e cumpra, ou perca a confiança. Cuidado com a insatisfação.</p></div>
+            <div><span>🌊</span><strong>Prepare-se</strong><p>Há rumores de chuva forte no fim do mandato. Quem desmatar a beira do rio e não construir diques vai pagar o preço.</p></div>
         </div>
 
         <div class="difficulty-row">
@@ -197,7 +233,7 @@
             <button class="btn btn-primary btn-large" id="btn-new">🌱 Novo jogo</button>
             <button class="btn btn-secondary btn-large" id="btn-continue" hidden>▶ Continuar</button>
         </div>
-        <p class="keys">Atalhos: <kbd>1</kbd>–<kbd>0</kbd> construções · <kbd>Espaço</kbd> pausa · <kbd>V</kbd> mapas de calor · <kbd>Esc</kbd> cancela</p>
+        <p class="keys">Atalhos: <kbd>1</kbd>–<kbd>0</kbd> <kbd>-</kbd> construções · <kbd>D</kbd> decretos · <kbd>P</kbd> promessa · <kbd>V</kbd> mapas de calor · <kbd>Espaço</kbd> pausa · <kbd>Esc</kbd> cancela</p>
         <p class="best" id="best-start"></p>
     </div>
 </div>
@@ -208,6 +244,7 @@
         <div class="hero-icon" id="end-icon">🏆</div>
         <h1 id="end-title">Fim de jogo</h1>
         <p class="lead" id="end-msg"></p>
+        <blockquote class="verdict" id="end-verdict"></blockquote>
         <div class="score">
             <div class="score-grade" id="end-grade">A</div>
             <div>
@@ -217,6 +254,8 @@
         </div>
         <div class="breakdown" id="end-breakdown"></div>
         <div class="end-stats" id="end-stats"></div>
+        <h3 class="epilogue-title">Sua gestão</h3>
+        <ul class="epilogue" id="end-epilogue"></ul>
         <div class="dialog-actions">
             <button class="btn btn-primary btn-large" id="btn-restart">🔄 Jogar novamente</button>
             <button class="btn btn-secondary btn-large" id="btn-menu">⚙️ Mudar dificuldade</button>
