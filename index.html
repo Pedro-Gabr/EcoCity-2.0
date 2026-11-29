@@ -20,10 +20,13 @@
     <div class="calendar" title="Progresso do mandato">
         <div class="calendar-text">
             <strong>Dia <span id="ui-day">1</span></strong>
-            <span class="muted">de 100 · Semana <span id="ui-week">1</span></span>
+            <span class="muted">de 100</span>
+            <span class="season" id="ui-season">☀️ Verão</span>
         </div>
         <div class="progress"><div id="day-fill" class="progress-fill"></div></div>
     </div>
+
+    <div class="modifiers" id="modifiers" aria-label="Efeitos temporários"></div>
 
     <div class="treasury" id="treasury" title="Orçamento da prefeitura e saldo diário">
         <span class="treasury-label">Orçamento</span>
@@ -40,12 +43,12 @@
 
     <div class="mobile-toggles">
         <button class="icon-btn" id="toggle-left" aria-label="Mostrar indicadores">📊</button>
-        <button class="icon-btn" id="toggle-right" aria-label="Mostrar eventos e missões">🎯</button>
+        <button class="icon-btn" id="toggle-right" aria-label="Mostrar pedidos, missões e pesquisa">🎯</button>
     </div>
 </header>
 
 <div class="layout">
-    <!-- Painel esquerdo: indicadores e políticas -->
+    <!-- Painel esquerdo: indicadores, histórico e finanças -->
     <aside class="panel panel-left" id="panel-left">
         <section class="card">
             <h3>Indicadores</h3>
@@ -55,13 +58,18 @@
                     <div class="meter"><div class="meter-fill info" id="bar-population"></div></div>
                     <div class="stat-sub" id="sub-population"></div>
                 </div>
-                <div class="stat" id="stat-happiness">
+                <div class="stat has-tip" id="stat-happiness">
                     <div class="stat-head"><span>😊 Felicidade</span><span class="stat-value" id="ui-happiness">60%</span></div>
                     <div class="meter"><div class="meter-fill" id="bar-happiness"></div></div>
                     <div class="stat-sub" id="sub-happiness"></div>
                 </div>
-                <div class="stat">
-                    <div class="stat-head"><span>🌫️ Poluição</span><span class="stat-value" id="ui-pollution">10%</span></div>
+                <div class="stat" title="Média da valorização das casas pela vizinhança. Entra direto na felicidade.">
+                    <div class="stat-head"><span>🏘️ Bairros</span><span class="stat-value" id="ui-neighborhood">0</span></div>
+                    <div class="meter"><div class="meter-fill" id="bar-neighborhood"></div></div>
+                    <div class="stat-sub" id="sub-neighborhood"></div>
+                </div>
+                <div class="stat has-tip" id="stat-pollution">
+                    <div class="stat-head"><span>💨 Poluição</span><span class="stat-value" id="ui-pollution">10%</span></div>
                     <div class="meter"><div class="meter-fill" id="bar-pollution"></div></div>
                     <div class="stat-sub" id="sub-pollution"></div>
                 </div>
@@ -84,18 +92,24 @@
         </section>
 
         <section class="card">
-            <h3>Balanço diário</h3>
-            <dl class="ledger" id="ledger"></dl>
+            <h3>Histórico</h3>
+            <div class="tabs" id="chart-tabs" role="group" aria-label="Indicador do gráfico"></div>
+            <svg class="chart" id="chart" viewBox="0 0 300 90" preserveAspectRatio="none" aria-hidden="true"></svg>
+            <p class="chart-meta" id="chart-meta"></p>
         </section>
 
         <section class="card">
-            <h3>Política fiscal</h3>
+            <h3>Finanças</h3>
+            <dl class="ledger" id="ledger"></dl>
+            <h4 class="subhead">Impostos</h4>
             <div class="segmented" id="tax-control" role="group" aria-label="Nível de impostos">
                 <button data-tax="low">Baixo</button>
                 <button data-tax="normal">Normal</button>
                 <button data-tax="high">Alto</button>
             </div>
             <p class="hint" id="tax-hint"></p>
+            <button class="btn btn-secondary btn-block" id="btn-loan">🏦 Empréstimo</button>
+            <p class="hint" id="loan-hint"></p>
         </section>
 
         <section class="card">
@@ -107,11 +121,19 @@
 
     <!-- Mapa -->
     <main class="map-area" id="map-area">
+        <div class="map-top">
+            <div class="views" id="views" role="group" aria-label="Mapa de calor"></div>
+            <div class="paused-badge">⏸ Pausado</div>
+        </div>
+        <p class="view-legend" id="view-legend" hidden></p>
         <div class="alerts" id="alerts" aria-live="polite"></div>
         <div class="toasts" id="toasts" aria-live="polite"></div>
-        <div class="paused-badge">⏸ Pausado</div>
         <div class="map-wrap" id="map-wrap">
             <div class="map" id="map" aria-label="Mapa da cidade"></div>
+        </div>
+        <div class="news" title="Jornal da cidade">
+            <span class="news-tag">📰 Jornal</span>
+            <span class="news-text" id="news-text"></span>
         </div>
         <div class="build-bar">
             <nav class="toolbar" id="toolbar" aria-label="Construções"></nav>
@@ -119,12 +141,12 @@
         </div>
     </main>
 
-    <!-- Painel direito: seleção, eventos e missões -->
+    <!-- Painel direito: seleção, pedidos, missões e pesquisa -->
     <aside class="panel panel-right" id="panel-right">
         <section class="card selection-card" id="selection-card" hidden></section>
 
         <section class="card">
-            <h3>Eventos <span class="badge" id="events-count">0</span></h3>
+            <h3>Pedidos da população <span class="badge" id="events-count">0</span></h3>
             <div id="events-list"></div>
         </section>
 
@@ -132,7 +154,23 @@
             <h3>Missões <span class="badge" id="missions-count">0/0</span></h3>
             <div id="missions-list"></div>
         </section>
+
+        <section class="card">
+            <h3>Pesquisa <span class="badge research-badge" id="research-points">0 pts</span></h3>
+            <p class="hint" id="research-hint"></p>
+            <div class="tech-list" id="tech-list"></div>
+        </section>
     </aside>
+</div>
+
+<!-- Dilema: pausa o jogo e pede uma escolha -->
+<div class="overlay hidden" id="decision">
+    <div class="dialog dialog-small" role="dialog" aria-labelledby="decision-title">
+        <div class="hero-icon" id="decision-icon">❓</div>
+        <h2 id="decision-title">Decisão</h2>
+        <p class="lead" id="decision-text"></p>
+        <div class="choices" id="decision-choices"></div>
+    </div>
 </div>
 
 <!-- Tela inicial -->
@@ -140,19 +178,26 @@
     <div class="dialog">
         <div class="hero-icon">🌍</div>
         <h1>EcoCity <span>2.0</span></h1>
-        <p class="lead">Você é o novo prefeito. Faça a cidade crescer por <strong>100 dias</strong> sem destruir o meio ambiente.</p>
+        <p class="lead">Você é o novo prefeito. Faça a cidade crescer por <strong>100 dias</strong> sem destruir o meio ambiente. Cada partida tem um mapa novo.</p>
 
         <div class="howto">
-            <div><span>🏗️</span><strong>Construa</strong><p>Escolha uma construção e clique no mapa. Parques perto de casas deixam os moradores felizes; indústrias ao lado, nem tanto.</p></div>
-            <div><span>⚖️</span><strong>Equilibre</strong><p>Empregos, energia e moradia fazem a cidade crescer. Poluição e impostos altos afastam as pessoas.</p></div>
-            <div><span>🎯</span><strong>Cumpra metas</strong><p>Missões e eventos dão dinheiro extra. Fique de olho nos alertas: eles avisam antes de cada derrota.</p></div>
+            <div><span>🏘️</span><strong>Planeje os bairros</strong><p>Casas valem mais perto de parques, escolas, hospitais, comércio, rios e matas, e menos perto de indústrias. Use os mapas de calor.</p></div>
+            <div><span>⚡</span><strong>Equilibre a cidade</strong><p>Empregos, energia e moradia fazem a cidade crescer. As estações mudam a produção de energia. Termelétricas são baratas, mas poluem muito.</p></div>
+            <div><span>🔬</span><strong>Inove</strong><p>Escolas geram pontos de pesquisa para liberar tecnologias verdes, como energia eólica e filtros industriais.</p></div>
+            <div><span>⚖️</span><strong>Decida</strong><p>Dilemas aparecem pelo caminho. Pedidos e missões rendem dinheiro, e os alertas avisam antes de cada derrota.</p></div>
+        </div>
+
+        <div class="difficulty-row">
+            <span class="muted">Dificuldade</span>
+            <div class="segmented" id="difficulty" role="group" aria-label="Dificuldade"></div>
+            <p class="hint" id="difficulty-hint"></p>
         </div>
 
         <div class="dialog-actions">
             <button class="btn btn-primary btn-large" id="btn-new">🌱 Novo jogo</button>
             <button class="btn btn-secondary btn-large" id="btn-continue" hidden>▶ Continuar</button>
         </div>
-        <p class="keys">Atalhos: <kbd>1</kbd>–<kbd>5</kbd> construções · <kbd>Espaço</kbd> pausa · <kbd>Esc</kbd> cancela</p>
+        <p class="keys">Atalhos: <kbd>1</kbd>–<kbd>0</kbd> construções · <kbd>Espaço</kbd> pausa · <kbd>V</kbd> mapas de calor · <kbd>Esc</kbd> cancela</p>
         <p class="best" id="best-start"></p>
     </div>
 </div>
@@ -174,6 +219,7 @@
         <div class="end-stats" id="end-stats"></div>
         <div class="dialog-actions">
             <button class="btn btn-primary btn-large" id="btn-restart">🔄 Jogar novamente</button>
+            <button class="btn btn-secondary btn-large" id="btn-menu">⚙️ Mudar dificuldade</button>
         </div>
     </div>
 </div>
