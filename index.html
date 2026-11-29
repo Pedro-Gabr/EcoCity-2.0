@@ -3,262 +3,178 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>EcoCity 2.0 - Simulador de Sustentabilidade</title>
+    <meta name="description" content="EcoCity 2.0 — construa e governe uma cidade sustentável por 100 dias.">
+    <title>EcoCity 2.0 — Simulador de Sustentabilidade</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌱</text></svg>">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
 
-<div class="game-header">
-    <div class="game-title">🌱 EcoCity 2.0</div>
-    <div class="header-actions">
-        <button class="header-btn" id="toggle-left-panel">📊 Painel Esquerdo</button>
-        <button class="header-btn" id="toggle-right-panel">🎯 Painel Direito</button>
-        <button class="header-btn" id="pause-btn">⏸️ Pausar</button>
+<!-- Barra superior -->
+<header class="topbar">
+    <div class="brand">
+        <span class="brand-icon">🌱</span>
+        <span class="brand-name">EcoCity <b>2.0</b></span>
+    </div>
+
+    <div class="calendar" title="Progresso do mandato">
+        <div class="calendar-text">
+            <strong>Dia <span id="ui-day">1</span></strong>
+            <span class="muted">de 100 · Semana <span id="ui-week">1</span></span>
+        </div>
+        <div class="progress"><div id="day-fill" class="progress-fill"></div></div>
+    </div>
+
+    <div class="treasury" id="treasury" title="Orçamento da prefeitura e saldo diário">
+        <span class="treasury-label">Orçamento</span>
+        <span class="treasury-value" id="ui-money">$10.000</span>
+        <span class="treasury-delta" id="ui-balance">+$0/dia</span>
+    </div>
+
+    <div class="speed" role="group" aria-label="Velocidade do jogo">
+        <button class="speed-btn" data-speed="0" title="Pausar (Espaço)" aria-label="Pausar">⏸</button>
+        <button class="speed-btn" data-speed="1" title="Velocidade normal">1×</button>
+        <button class="speed-btn" data-speed="2" title="Velocidade rápida">2×</button>
+        <button class="speed-btn" data-speed="3" title="Velocidade máxima">3×</button>
+    </div>
+
+    <div class="mobile-toggles">
+        <button class="icon-btn" id="toggle-left" aria-label="Mostrar indicadores">📊</button>
+        <button class="icon-btn" id="toggle-right" aria-label="Mostrar eventos e missões">🎯</button>
+    </div>
+</header>
+
+<div class="layout">
+    <!-- Painel esquerdo: indicadores e políticas -->
+    <aside class="panel panel-left" id="panel-left">
+        <section class="card">
+            <h3>Indicadores</h3>
+            <div class="stat-list">
+                <div class="stat">
+                    <div class="stat-head"><span>👥 População</span><span class="stat-value" id="ui-population">100</span></div>
+                    <div class="meter"><div class="meter-fill info" id="bar-population"></div></div>
+                    <div class="stat-sub" id="sub-population"></div>
+                </div>
+                <div class="stat" id="stat-happiness">
+                    <div class="stat-head"><span>😊 Felicidade</span><span class="stat-value" id="ui-happiness">60%</span></div>
+                    <div class="meter"><div class="meter-fill" id="bar-happiness"></div></div>
+                    <div class="stat-sub" id="sub-happiness"></div>
+                </div>
+                <div class="stat">
+                    <div class="stat-head"><span>🌫️ Poluição</span><span class="stat-value" id="ui-pollution">10%</span></div>
+                    <div class="meter"><div class="meter-fill" id="bar-pollution"></div></div>
+                    <div class="stat-sub" id="sub-pollution"></div>
+                </div>
+                <div class="stat">
+                    <div class="stat-head"><span>⚡ Energia</span><span class="stat-value" id="ui-energy">0/0 MW</span></div>
+                    <div class="meter"><div class="meter-fill" id="bar-energy"></div></div>
+                    <div class="stat-sub" id="sub-energy"></div>
+                </div>
+                <div class="stat">
+                    <div class="stat-head"><span>💼 Empregos</span><span class="stat-value" id="ui-jobs">0/0</span></div>
+                    <div class="meter"><div class="meter-fill" id="bar-jobs"></div></div>
+                    <div class="stat-sub" id="sub-jobs"></div>
+                </div>
+                <div class="stat">
+                    <div class="stat-head"><span>♻️ Reciclagem</span><span class="stat-value" id="ui-recycling">0%</span></div>
+                    <div class="meter"><div class="meter-fill" id="bar-recycling"></div></div>
+                    <div class="stat-sub" id="sub-recycling"></div>
+                </div>
+            </div>
+        </section>
+
+        <section class="card">
+            <h3>Balanço diário</h3>
+            <dl class="ledger" id="ledger"></dl>
+        </section>
+
+        <section class="card">
+            <h3>Política fiscal</h3>
+            <div class="segmented" id="tax-control" role="group" aria-label="Nível de impostos">
+                <button data-tax="low">Baixo</button>
+                <button data-tax="normal">Normal</button>
+                <button data-tax="high">Alto</button>
+            </div>
+            <p class="hint" id="tax-hint"></p>
+        </section>
+
+        <section class="card">
+            <h3>Campanha ambiental</h3>
+            <p class="hint">+10 de felicidade por 5 dias e mais consciência sobre reciclagem.</p>
+            <button class="btn btn-secondary btn-block" id="btn-campaign">📢 Lançar campanha</button>
+        </section>
+    </aside>
+
+    <!-- Mapa -->
+    <main class="map-area" id="map-area">
+        <div class="alerts" id="alerts" aria-live="polite"></div>
+        <div class="toasts" id="toasts" aria-live="polite"></div>
+        <div class="paused-badge">⏸ Pausado</div>
+        <div class="map-wrap" id="map-wrap">
+            <div class="map" id="map" aria-label="Mapa da cidade"></div>
+        </div>
+        <div class="build-bar">
+            <nav class="toolbar" id="toolbar" aria-label="Construções"></nav>
+            <div class="tool-hint" id="tool-hint"></div>
+        </div>
+    </main>
+
+    <!-- Painel direito: seleção, eventos e missões -->
+    <aside class="panel panel-right" id="panel-right">
+        <section class="card selection-card" id="selection-card" hidden></section>
+
+        <section class="card">
+            <h3>Eventos <span class="badge" id="events-count">0</span></h3>
+            <div id="events-list"></div>
+        </section>
+
+        <section class="card">
+            <h3>Missões <span class="badge" id="missions-count">0/0</span></h3>
+            <div id="missions-list"></div>
+        </section>
+    </aside>
+</div>
+
+<!-- Tela inicial -->
+<div class="overlay" id="start-screen">
+    <div class="dialog">
+        <div class="hero-icon">🌍</div>
+        <h1>EcoCity <span>2.0</span></h1>
+        <p class="lead">Você é o novo prefeito. Faça a cidade crescer por <strong>100 dias</strong> sem destruir o meio ambiente.</p>
+
+        <div class="howto">
+            <div><span>🏗️</span><strong>Construa</strong><p>Escolha uma construção e clique no mapa. Parques perto de casas deixam os moradores felizes; indústrias ao lado, nem tanto.</p></div>
+            <div><span>⚖️</span><strong>Equilibre</strong><p>Empregos, energia e moradia fazem a cidade crescer. Poluição e impostos altos afastam as pessoas.</p></div>
+            <div><span>🎯</span><strong>Cumpra metas</strong><p>Missões e eventos dão dinheiro extra. Fique de olho nos alertas: eles avisam antes de cada derrota.</p></div>
+        </div>
+
+        <div class="dialog-actions">
+            <button class="btn btn-primary btn-large" id="btn-new">🌱 Novo jogo</button>
+            <button class="btn btn-secondary btn-large" id="btn-continue" hidden>▶ Continuar</button>
+        </div>
+        <p class="keys">Atalhos: <kbd>1</kbd>–<kbd>5</kbd> construções · <kbd>Espaço</kbd> pausa · <kbd>Esc</kbd> cancela</p>
+        <p class="best" id="best-start"></p>
     </div>
 </div>
 
-<div class="game-main-container">
-    <!-- Tela Inicial -->
-    <div id="start-screen" class="screen">
-        <div class="eco-icon">🌍</div>
-        <h1>EcoCity 2.0</h1>
-        <p style="font-size: 1.1em; max-width: 800px; line-height: 1.5; margin-bottom: 20px;">
-            Construa e gerencie uma cidade sustentável! Equilibre desenvolvimento econômico com preservação ambiental.
-            Cada decisão afeta o futuro do seu ecossistema.
-        </p>
-        <div style="background: rgba(60, 179, 113, 0.1); padding: 15px; border-radius: 12px; max-width: 800px; margin-top: 15px;">
-            <h3 style="color: #98FB98; margin-bottom: 10px;">🎯 Objetivo do Jogo</h3>
-            <p style="color: #F0F8FF; font-size: 0.9em;">
-                Mantenha a cidade funcionando por 100 dias sem causar colapso ecológico.
-                Gerencie eventos, construa infraestrutura e mantenha a população feliz!
-            </p>
-            <div style="display: flex; justify-content: center; gap: 20px; margin-top: 15px; flex-wrap: wrap;">
-                <div style="text-align: center;">
-                    <div style="font-size: 1.8em;">🏠</div>
-                    <div style="font-size: 0.75em;">Cada casa abriga 100 pessoas</div>
-                </div>
-                <div style="text-align: center;">
-                    <div style="font-size: 1.8em;">🏭</div>
-                    <div style="font-size: 0.75em;">Indústrias criam empregos</div>
-                </div>
-                <div style="text-align: center;">
-                    <div style="font-size: 1.8em;">⚡</div>
-                    <div style="font-size: 0.75em;">Energia para cada construção</div>
-                </div>
+<!-- Tela final -->
+<div class="overlay hidden" id="end-screen">
+    <div class="dialog">
+        <div class="hero-icon" id="end-icon">🏆</div>
+        <h1 id="end-title">Fim de jogo</h1>
+        <p class="lead" id="end-msg"></p>
+        <div class="score">
+            <div class="score-grade" id="end-grade">A</div>
+            <div>
+                <div class="score-value"><span id="end-score">0</span><small>/100</small></div>
+                <div class="best" id="end-best"></div>
             </div>
         </div>
-        <button class="btn-large" id="start-btn">🌱 Iniciar Jogo</button>
-    </div>
-
-    <div class="game-container">
-        <!-- Painel Esquerdo -->
-        <aside class="left-panel" id="left-panel">
-            <!-- Status Compacto -->
-            <div class="card">
-                <h3>🏙️ Status da Cidade</h3>
-                <div class="status-compact">
-                    <div class="status-item">
-                        <div class="status-label">Dia</div>
-                        <div id="ui-day" class="status-value">1</div>
-                    </div>
-                    <div class="status-item">
-                        <div class="status-label">População</div>
-                        <div id="ui-pop" class="status-value">100</div>
-                    </div>
-                    <div class="status-item">
-                        <div class="status-label">Semana</div>
-                        <div id="ui-week" class="status-value">1</div>
-                    </div>
-                    <div class="status-item">
-                        <div class="status-label">Imigrantes</div>
-                        <div id="ui-migrants" class="status-value">0</div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Indicadores -->
-            <div class="card">
-                <h3>📊 Indicadores</h3>
-                <div class="indicators-grid">
-                    <div class="indicator-item money">
-                        <div class="indicator-header">
-                            <div>💰 Orçamento</div>
-                            <div id="ui-money" class="indicator-value">$10,000</div>
-                        </div>
-                        <div class="indicator-progress">
-                            <div id="bar-money" class="indicator-fill" style="width: 50%; background: var(--eco-yellow);"></div>
-                        </div>
-                    </div>
-                    <div class="indicator-item energy">
-                        <div class="indicator-header">
-                            <div>⚡ Energia</div>
-                            <div id="ui-energy" class="indicator-value">100%</div>
-                        </div>
-                        <div class="indicator-progress">
-                            <div id="bar-energy" class="indicator-fill" style="width: 100%; background: var(--eco-blue);"></div>
-                        </div>
-                    </div>
-                    <div class="indicator-item happy">
-                        <div class="indicator-header">
-                            <div>😊 Felicidade</div>
-                            <div id="ui-happy" class="indicator-value">60%</div>
-                        </div>
-                        <div class="indicator-progress">
-                            <div id="bar-happy" class="indicator-fill" style="width: 60%; background: #FF69B4;"></div>
-                        </div>
-                    </div>
-                    <div class="indicator-item pollution">
-                        <div class="indicator-header">
-                            <div>🌫️ Poluição</div>
-                            <div id="ui-pollute" class="indicator-value">10%</div>
-                        </div>
-                        <div class="indicator-progress">
-                            <div id="bar-pollute" class="indicator-fill" style="width: 10%; background: var(--eco-red);"></div>
-                        </div>
-                    </div>
-                    <div class="indicator-item employment">
-                        <div class="indicator-header">
-                            <div>💼 Empregos</div>
-                            <div id="ui-jobs" class="indicator-value">0/0</div>
-                        </div>
-                        <div class="indicator-progress">
-                            <div id="bar-jobs" class="indicator-fill" style="width: 0%; background: var(--eco-purple);"></div>
-                        </div>
-                    </div>
-                    <div class="indicator-item housing">
-                        <div class="indicator-header">
-                            <div>🏠 Habitação</div>
-                            <div id="ui-housing" class="indicator-value">0/0</div>
-                        </div>
-                        <div class="indicator-progress">
-                            <div id="bar-housing" class="indicator-fill" style="width: 0%; background: #3498db;"></div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Ações -->
-            <div class="card">
-                <h3>⚙️ Ações</h3>
-                <div class="controls-grid">
-                    <button class="action-btn" id="btn-house">
-                        <div class="btn-icon">🏠</div>
-                        <div>Residencial</div>
-                        <div class="btn-cost">$1,500</div>
-                    </button>
-                    <button class="action-btn" id="btn-factory">
-                        <div class="btn-icon">🏭</div>
-                        <div>Indústria</div>
-                        <div class="btn-cost">$3,000</div>
-                    </button>
-                    <button class="action-btn" id="btn-solar">
-                        <div class="btn-icon">☀️</div>
-                        <div>Solar</div>
-                        <div class="btn-cost">$4,000</div>
-                    </button>
-                    <button class="action-btn" id="btn-park">
-                        <div class="btn-icon">🌳</div>
-                        <div>Parque</div>
-                        <div class="btn-cost">$2,500</div>
-                    </button>
-                    <button class="action-btn" id="btn-recycle">
-                        <div class="btn-icon">♻️</div>
-                        <div>Reciclagem</div>
-                        <div class="btn-cost">$3,500</div>
-                    </button>
-                    <button class="action-btn" id="btn-upgrade">
-                        <div class="btn-icon">⬆️</div>
-                        <div>Melhorar</div>
-                        <div class="btn-cost">Var.</div>
-                    </button>
-                </div>
-                <div style="margin-top: 10px;">
-                    <button class="action-btn" id="btn-campaign" style="width: 100%; padding: 8px;">
-                        <div class="btn-icon">📢</div>
-                        <div>Campanha</div>
-                        <div class="cooldown-overlay" id="campaign-cooldown" style="display: none;">5 dias</div>
-                    </button>
-                </div>
-            </div>
-        </aside>
-
-        <!-- Área Principal do Jogo -->
-        <main class="game-area" id="game-area">
-            <!-- Grid será gerado dinamicamente -->
-            <div class="game-grid" id="game-grid"></div>
-        </main>
-
-        <!-- Painel Direito -->
-        <aside class="right-panel" id="right-panel">
-            <!-- Eventos Temporários -->
-            <div class="card">
-                <h3>📢 Eventos Ativos</h3>
-                <div id="active-events" style="max-height: 200px; overflow-y: auto;">
-                    <div style="text-align: center; padding: 15px; color: #98FB98; font-size: 0.85em;">
-                        Nenhum evento ativo no momento
-                    </div>
-                </div>
-            </div>
-
-            <!-- Missões -->
-            <div class="card" style="flex-grow: 1;">
-                <h3>🎯 Missões</h3>
-                <div id="missions-list" style="overflow-y: auto; max-height: 300px;">
-                    <!-- Missões serão carregadas aqui -->
-                </div>
-            </div>
-
-            <!-- Informações da Semana -->
-            <div class="card">
-                <h3>📅 Semana Atual</h3>
-                <div style="font-size: 0.85em;">
-                    <div style="margin-bottom: 6px;">
-                        <span style="color: #98FB98;">Dia:</span> 
-                        <span id="current-day-info">1/100</span>
-                    </div>
-                    <div style="margin-bottom: 6px;">
-                        <span style="color: #98FB98;">Eventos esta semana:</span>
-                        <span id="events-this-week">0/2</span>
-                    </div>
-                    <div>
-                        <span style="color: #98FB98;">Próximos impostos:</span>
-                        <span id="next-tax">7 dias</span>
-                    </div>
-                </div>
-            </div>
-        </aside>
-    </div>
-
-    <!-- Barra de Dias -->
-    <div class="day-bar">
-        <div>Dia: <span id="current-day">1</span>/100</div>
-        <div class="day-progress">
-            <div id="day-fill" class="day-fill" style="width: 1%"></div>
+        <div class="breakdown" id="end-breakdown"></div>
+        <div class="end-stats" id="end-stats"></div>
+        <div class="dialog-actions">
+            <button class="btn btn-primary btn-large" id="btn-restart">🔄 Jogar novamente</button>
         </div>
-        <div id="eco-status" style="color: #98FB98;">🌿 Sustentável</div>
-    </div>
-
-    <!-- Info do Dia -->
-    <div class="day-info">
-        Semana <span id="week-number" class="week-indicator">1</span> • 
-        <span id="day-status">Dia de trabalho</span>
-    </div>
-
-    <!-- Indicador de Migrantes -->
-    <div id="migrants-indicator" class="migrants-indicator">
-        <span id="migrants-count">0</span> imigrantes esperando por casas
-    </div>
-
-    <!-- Tela Final -->
-    <div id="end-screen" class="screen hidden">
-        <div class="eco-icon" id="end-icon">🏆</div>
-        <h1 id="end-title">Fim do Jogo</h1>
-        <p id="end-msg" style="font-size: 1.2em; max-width: 800px; line-height: 1.5; margin-bottom: 25px;"></p>
-        <div id="final-stats" class="card" style="width: 90%; max-width: 700px; text-align: left; margin-bottom: 25px;">
-            <h3>📈 Estatísticas Finais</h3>
-            <div id="stats-content" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px;"></div>
-        </div>
-        <button class="btn-large" id="restart-btn">🔄 Jogar Novamente</button>
     </div>
 </div>
 
